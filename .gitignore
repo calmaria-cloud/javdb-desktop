@@ -1,0 +1,25 @@
+/target
+*.pdb
+
+# 签名证书与私钥（严禁提交到仓库）
+*.pfx
+*.p12
+*.pvk
+*.cer
+*.crt
+codesign*.key
+*.pem
+!assets/*.pem
+
+# 发行产物与打包暂存
+/dist/
+/release/
+*.jbk
+
+# 临时脚本与缓存
+__pycache__/
+*.pyc
+*.tmp
+*.bak
+/screenshot_*.png
+/codesign*.ps1.local

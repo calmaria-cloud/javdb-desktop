@@ -1,0 +1,21 @@
+name: 建议新功能
+description: 分享使用中遇到的不便或改进想法
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这是公开讨论区。请使用虚构示例，避免透露账号、访问凭据或个人记录。
+  - type: textarea
+    id: context
+    attributes:
+      label: 你想完成什么
+      description: 在哪个页面遇到了什么不便？现在是怎么操作的？
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: 你希望怎样改进
+      description: 可以描述一次理想的操作过程，以及你期望看到的结果。
+    validations:
+      required: true
