@@ -154,9 +154,8 @@ pub fn build_enhanced_nfo(d: &MovieDetail) -> String {
     for dir in &d.director {
         s.push_str(&format!("  <director>{}</director>\n", esc(&dir.name)));
     }
-    for sr in &d.series {
+    if let Some(sr) = d.series.first() {
         s.push_str(&format!("  <set><name>{}</name></set>\n", esc(&sr.name)));
-        break;
     }
     s.push_str(&format!("  <plot>{}</plot>\n", esc(&d.title)));
     if !d.cover_url.is_empty() {

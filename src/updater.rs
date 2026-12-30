@@ -210,17 +210,22 @@ pub fn check_update_with_policy(
     public_key_hex: &str,
     allow_unsigned: bool,
 ) -> Result<Option<UpdateInfo>, String> {
-    if manifest_url.trim().is_empty() {
-        return Err("未配置更新清单 URL（设置 → 自动更新中可填 manifest JSON 地址）".into());
-    }
-    let body = http_get_text(manifest_url.trim(), proxy)?;
+    let body = fetch_manifest_body(manifest_url, proxy)?;
     let info = parse_manifest_with_key(&body, public_key_hex, allow_unsigned)?;
-    let current = env!("CARGO_PKG_VERSION");
-    if version_gt(&info.version, current) {
-        Ok(Some(info))
-    } else {
-        Ok(None)
+    Ok(version_gt(&info.version, env!("CARGO_PKG_VERSION")).then_some(info))
+}
+
+/// 发布核对需要读取相同版本的清单。使用和客户端检查更新相同的网络与验签策略。
+pub fn fetch_signed_manifest(manifest_url: &str, proxy: &str) -> Result<UpdateInfo, String> {
+    let body = fetch_manifest_body(manifest_url, proxy)?;
+    parse_manifest_with_key(&body, UPDATE_PUBLIC_KEY_HEX, false)
+}
+
+fn fetch_manifest_body(manifest_url: &str, proxy: &str) -> Result<String, String> {
+    if manifest_url.trim().is_empty() {
+        return Err("未配置更新地址，请在「设置 → 外观与系统 → 客户端更新」中填写".into());
     }
+    http_get_text(manifest_url.trim(), proxy)
 }
 
 fn http_get_text(url: &str, proxy: &str) -> Result<String, String> {
@@ -352,12 +357,27 @@ impl StagedUpdate {
 }
 
 pub fn stage_update(info: &UpdateInfo, proxy: &str) -> Result<StagedUpdate, String> {
-    verify_manifest_signature(info, UPDATE_PUBLIC_KEY_HEX)?;
-    if !version_gt(&info.version, env!("CARGO_PKG_VERSION")) {
+    stage_update_in(
+        info,
+        proxy,
+        UPDATE_PUBLIC_KEY_HEX,
+        env!("CARGO_PKG_VERSION"),
+        &update_stage_dir(),
+    )
+}
+
+fn stage_update_in(
+    info: &UpdateInfo,
+    proxy: &str,
+    key: &str,
+    installed: &str,
+    root: &Path,
+) -> Result<StagedUpdate, String> {
+    verify_manifest_signature(info, key)?;
+    if !version_gt(&info.version, installed) {
         return Err("拒绝安装不高于当前版本的更新".into());
     }
-    let root = update_stage_dir();
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let dir = root.join(format!(
         "stage_{}_{}",
         info.version,
@@ -939,6 +959,21 @@ mod tests {
         assert!(version_gt("1.0.0", "0.99.9"));
         assert!(!version_gt("0.4.0", "0.4.0"));
         assert!(!version_gt("0.3.9", "0.4.0"));
+        for installed in ["1.0.0", "1.0.1", "1.1.0", "1.1.1"] {
+            assert!(!version_gt("1.0.0", installed));
+            assert!(version_gt("1.1.2", installed));
+        }
+    }
+
+    #[test]
+    fn release_redirects_can_use_https_asset_queries() {
+        assert!(validate_update_url(crate::config::GITHUB_UPDATE_MANIFEST).is_ok());
+        assert!(
+            validate_update_url("https://release-assets.githubusercontent.com/file?key=1&v=2")
+                .is_ok()
+        );
+        assert!(validate_update_url("http://github.com/releases/download/file").is_err());
+        assert!(validate_update_url("https://user:pass@example.org/pkg.zip").is_err());
     }
 
     #[test]
@@ -1085,6 +1120,71 @@ mod tests {
         let log_entries: Vec<_> = std::fs::read_dir(out_dir.join("logs")).unwrap().collect();
         assert_eq!(log_entries.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_upgrade_stages_only_newer_packages_and_preserves_user_data() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let dir = std::env::temp_dir().join(crate::device_store::random_uuid_v4());
+        std::fs::create_dir(&dir).unwrap();
+        let library = dir.join("library.json");
+        let data = br#"{"favorites":[{"id":"demo"}],"ratings":[{"movie_id":"demo","stars":4}]}"#;
+        std::fs::write(&library, data).unwrap();
+        let root = dir.join("updates");
+        let package = dir.join("fixture.zip");
+        let payload = b"sample-v1.1.2";
+        write_store_zip(&package, &[("javdb-desktop.exe".into(), payload.to_vec())]).unwrap();
+        let bytes = std::fs::read(&package).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk = hex_lower_bytes(&sk.verifying_key().to_bytes());
+        let url = format!("http://{}/pkg.zip", listener.local_addr().unwrap());
+        let sha256 = sha256_hex(&bytes);
+        let sign = |msg: &[u8]| hex_lower_bytes(&sk.sign(msg).to_bytes());
+        let info = UpdateInfo {
+            version: "1.1.2".into(),
+            sig: sign(&canonical_manifest_message("1.1.2", &url, &sha256)),
+            sig_v2: Some(sign(&canonical_manifest_message_v2(
+                "1.1.2", &url, &sha256, "",
+            ))),
+            notes: String::new(),
+            url,
+            sha256,
+        };
+        for current in ["1.1.2", "1.2.0"] {
+            assert!(stage_update_in(&info, "", &pk, current, &root)
+                .unwrap_err()
+                .contains("不高于"));
+            assert!(!root.exists());
+        }
+        let server = std::thread::spawn(move || {
+            for body in [b"wrong archive".as_slice(), &bytes, &bytes] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut req = [0; 2048];
+                assert!(socket.read(&mut req).unwrap() > 0);
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                socket.write_all(body).unwrap();
+            }
+        });
+        assert!(stage_update_in(&info, "", &pk, "1.0.0", &root)
+            .unwrap_err()
+            .contains("SHA-256"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        for current in ["1.0.0", "1.1.1"] {
+            let staged = stage_update_in(&info, "", &pk, current, &root).unwrap();
+            staged.verify().unwrap();
+            assert_eq!(std::fs::read(staged.path()).unwrap(), payload);
+        }
+        server.join().unwrap();
+        assert_eq!(std::fs::read(&library).unwrap(), data);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

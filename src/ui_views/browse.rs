@@ -6,31 +6,28 @@ use crate::theme as app_theme;
 
 impl crate::ui::JavDbApp {
     pub(in crate::ui) fn draw_browse(&mut self, ui: &mut Ui, actions: &mut Vec<UiAction>) {
+        // 外部链接冷启动或账号切换后，首次回到列表时再加载，保留正常返回时的列表和位置。
+        if self.current_url.is_empty() && !self.offline_demo && !self.list_loading {
+            self.fetch_list(self.current_target.clone(), false);
+        }
         let p = ui_kit::pal();
-        let (header_icon, default_sub) = match &self.current_target {
-            PageTarget::Home { .. } => (
-                Icon::Home,
-                "发现最新作品与精选榜单 · 点击卡片查看详情，悬浮右上角心形快速收藏",
-            ),
-            PageTarget::Search { query, .. } => {
-                let _ = query;
-                (
-                    Icon::Search,
-                    "搜索结果 · 点击卡片查看详情与磁力，悬浮右上角心形快速收藏",
-                )
-            }
-            PageTarget::Url { .. } => (
-                Icon::Compass,
-                "点击卡片查看详情与磁力 · 悬浮卡片右上角心形快速收藏",
-            ),
-        };
-        let subtitle = if self.current_url.trim().is_empty() {
-            default_sub.to_string()
-        } else {
-            format!("{}  ·  {}", default_sub, self.current_url)
+        let (header_icon, subtitle) = match &self.current_target {
+            PageTarget::Home { .. } => (Icon::Home, "点击卡片查看详情，点击右上角心形收藏"),
+            PageTarget::Search { .. } => (Icon::Search, "点击卡片查看详情，切换排序可调整结果顺序"),
+            PageTarget::Url { .. } => (Icon::Compass, "点击卡片查看详情，点击右上角心形收藏"),
         };
         let mut refresh_clicked = false;
-        ui_kit::page_header(ui, header_icon, &self.heading.clone(), &subtitle, |ui| {
+        let title = layout_text_lines(
+            ui,
+            &self.heading,
+            app_theme::bold_font(21.0),
+            ui.available_width() - 164.0,
+            1,
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+        ui_kit::page_header(ui, header_icon, &title, subtitle, |ui| {
             if ui_kit::draw_action_button(
                 ui,
                 Some(Icon::Refresh),
@@ -38,6 +35,7 @@ impl crate::ui::JavDbApp {
                 ui_kit::BtnKind::Secondary,
                 !self.list_loading,
             )
+            .on_hover_text(format!("刷新当前页面\n{}", self.current_url))
             .clicked()
             {
                 refresh_clicked = true;
@@ -79,9 +77,13 @@ impl crate::ui::JavDbApp {
                             );
                         });
                     ui.label(
-                        RichText::new("（同网页版 sb 参数）")
-                            .size(11.0)
-                            .color(p.text_faint),
+                        RichText::new(if cur_sort == "1" {
+                            "最新发布的排在前面"
+                        } else {
+                            "优先显示匹配度高的结果"
+                        })
+                        .size(11.0)
+                        .color(p.text_faint),
                     );
                 });
             });
@@ -91,7 +93,6 @@ impl crate::ui::JavDbApp {
                         query,
                         kind,
                         filter,
-                        page,
                         ..
                     } = self.current_target.clone()
                     {
@@ -101,7 +102,7 @@ impl crate::ui::JavDbApp {
                                 query,
                                 kind,
                                 filter,
-                                page,
+                                page: 1,
                                 sort,
                             },
                             true,
@@ -231,11 +232,12 @@ impl crate::ui::JavDbApp {
             }
         }
 
-        // 分页与每行列数工具条
+        // 按窗口显示实际列数，保留用户设置的首选值。
+        let max_columns = ui_kit::MovieGrid::capacity(ui.available_width());
         ui_kit::soft_card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                let can_prev = self.prev_href.is_some() || self.page > 1;
+                let can_prev = !self.list_loading && (self.prev_href.is_some() || self.page > 1);
                 if ui_kit::draw_action_button(
                     ui,
                     Some(Icon::ChevronLeft),
@@ -280,24 +282,14 @@ impl crate::ui::JavDbApp {
                     Some(Icon::ChevronRight),
                     "下一页",
                     ui_kit::BtnKind::Secondary,
-                    self.next_href.is_some(),
+                    !self.list_loading && self.next_href.is_some(),
                 )
                 .clicked()
                 {
                     self.goto_adjacent_page(true, actions);
                 }
-                ui.add_space(8.0);
-                if ui_kit::draw_action_button(
-                    ui,
-                    Some(Icon::Refresh),
-                    "刷新列表",
-                    ui_kit::BtnKind::Ghost,
-                    !self.list_loading,
-                )
-                .on_hover_text("重新拉取当前页面")
-                .clicked()
-                {
-                    self.fetch_list(self.current_target.clone(), true);
+                if self.columns > max_columns {
+                    ui.label(RichText::new(format!("当前窗口每行 {max_columns} 列")).size(11.5).color(p.text_dim));
                 }
 
                 // 右侧每行列数紧凑按钮组
@@ -320,14 +312,18 @@ impl crate::ui::JavDbApp {
                                 .min_size(Vec2::new(32.0, 27.0));
                         if ui
                             .add(btn)
-                            .on_hover_text(format!("每行显示 {} 列", c))
+                            .on_hover_text(if c > max_columns {
+                                format!("首选 {c} 列，当前窗口最多显示 {max_columns} 列，放宽窗口后自动调整")
+                            } else {
+                                format!("每行显示 {c} 列")
+                            })
                             .clicked()
                         {
                             picked = Some(c);
                         }
                     }
                     ui.add_space(6.0);
-                    ui.label(RichText::new("每行").size(12.0).color(p.text_dim));
+                    ui.label(RichText::new("首选列数").size(12.0).color(p.text_dim));
                     if let Some(c) = picked {
                         self.columns = c;
                         self.cfg.columns = self.columns;
@@ -454,7 +450,12 @@ impl crate::ui::JavDbApp {
 
         if self.list_items.is_empty() {
             if self.list_loading {
-                ui_kit::skeleton_grid(ui, self.columns);
+                ui_kit::MovieGrid::new(
+                    ui.available_width(),
+                    self.columns,
+                    self.cfg.appearance.compact_grid,
+                )
+                .skeleton(ui);
             } else {
                 if let Some(resp) = ui_kit::empty_state(
                     ui,
@@ -618,9 +619,7 @@ impl crate::ui::JavDbApp {
             }
         }
         if open_settings {
-            self.settings_draft = self.cfg.clone();
-            self.cookie_draft = self.cfg.cookie_plain();
-            self.view = View::Settings;
+            self.open_settings_at(SettingsTarget::Network);
         }
         let _ = r;
         ui.add_space(10.0);
@@ -649,6 +648,7 @@ impl crate::ui::JavDbApp {
         actions: &mut Vec<UiAction>,
     ) {
         ScrollArea::vertical()
+            .id_salt(("movie_grid", self.view, &self.current_target))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.draw_movie_grid_inner(ui, items, actions);
@@ -661,22 +661,21 @@ impl crate::ui::JavDbApp {
         items: &[MovieSummary],
         actions: &mut Vec<UiAction>,
     ) {
-        let avail = ui.available_width();
-        let compact = self.cfg.appearance.compact_grid;
-        let cols = self
-            .columns
-            .clamp(2, 8)
-            .min(((avail / 175.0).floor() as usize).max(2))
-            .max(1);
-        let gap = if compact { 12.0 } else { 15.0 };
-        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(140.0);
-        let cover_h = (card_w - 16.0) * if compact { 0.62 } else { 0.64 };
-        let info_h = if compact { 92.0 } else { 104.0 };
-        let card_h = 8.0 + cover_h + info_h;
+        let ui_kit::MovieGrid {
+            cols,
+            gap,
+            card_w,
+            cover_h,
+            card_h,
+        } = ui_kit::MovieGrid::new(
+            ui.available_width(),
+            self.columns,
+            self.cfg.appearance.compact_grid,
+        );
 
         // 虚拟滚动（兼容父级 ScrollArea）：利用父滚动区的 clip_rect 计算可视行区间，
         // 不可见行用垂直占位空间跳过，只实例化屏幕内（含少量上下预取）的卡片。
-        let rows = (items.len() + cols - 1) / cols;
+        let rows = items.len().div_ceil(cols);
         let row_h = card_h + gap;
         let origin_y = ui.cursor().min.y;
         let clip = ui.clip_rect();
@@ -687,7 +686,7 @@ impl crate::ui::JavDbApp {
             .min(rows);
         let last_row_excl = (((visible_bottom / row_h).ceil() as usize) + 2).min(rows);
         if first_row > 0 {
-            ui.allocate_space(Vec2::new(1.0, first_row as f32 * row_h));
+            ui.add_space(first_row as f32 * row_h);
         }
         for r in first_row..last_row_excl.max(first_row) {
             let start = r * cols;
@@ -711,11 +710,11 @@ impl crate::ui::JavDbApp {
                     index += 1;
                 }
             });
-            ui.add_space(gap);
+            ui.add_space((gap - ui.spacing().item_spacing.y).max(0.0));
         }
         let tail_space = (rows.saturating_sub(last_row_excl)) as f32 * row_h;
         if tail_space > 0.0 {
-            ui.allocate_space(Vec2::new(1.0, tail_space));
+            ui.add_space(tail_space);
         }
     }
 
@@ -765,14 +764,24 @@ impl crate::ui::JavDbApp {
         );
         ui.painter()
             .rect_filled(cover_rect, Rounding::same(9), p.bg_input);
-        if let Some((tex, tw, th)) = self.images.request(
+        let cover = if self.offline_demo {
+            None
+        } else {
+            crate::image_cache::full_cover_url(&m.cover_url)
+        };
+        if let Some((tex, tw, th)) = self.images.request_with_fallback(
             &self.ctx,
             &self.cmd_tx,
+            cover.as_deref().unwrap_or(&m.cover_url),
             &m.cover_url,
             &self.cfg.proxy,
             &self.cfg.base_url,
         ) {
-            ui_kit::paint_cover_crop(ui, cover_rect, &tex, tw, th, 9);
+            if tw < th {
+                ui_kit::paint_image_fit(ui, cover_rect, &tex, 9);
+            } else {
+                ui_kit::paint_cover_crop(ui, cover_rect, &tex, tw, th, 9);
+            }
         } else {
             let failed = matches!(
                 self.images.entries.get(&m.cover_url),
@@ -796,30 +805,36 @@ impl crate::ui::JavDbApp {
         let dark_bg = ui_kit::rgba_alpha(Color32::BLACK, 185);
         let mut bx = cover_rect.left() + 6.0;
         let by = cover_rect.top() + 6.0;
-        let max_bx = cover_rect.right() - 44.0;
+        let max_bx = if is_fav || hovered {
+            star_rect.left() - 4.0
+        } else {
+            cover_rect.right() - 4.0
+        };
         let mut push_badge = |text: &str, fg: Color32| {
             let tw_est = text
                 .chars()
                 .map(|c| if c.is_ascii() { 7.0 } else { 12.0 })
                 .sum::<f32>()
                 + 16.0;
-            if bx + tw_est <= max_bx + 40.0 && bx < max_bx {
+            if bx + tw_est <= max_bx {
                 let bw = ui_kit::badge(ui.painter(), egui::pos2(bx, by), text, fg, dark_bg);
                 bx += bw + 4.0;
             }
         };
+        // 徽标底色一直是深色的，浅色主题也需要明亮的前景色。
+        let badge_colors = if p.dark { p } else { app_theme::OBSIDIAN };
         if m.tags.iter().any(|t| t.contains("中字")) {
             push_badge("中字", Color32::from_rgb(110, 245, 165));
         }
         if m.magnets_count > 0 {
-            push_badge(&format!("磁链 {}", m.magnets_count), p.blue);
+            push_badge(&format!("磁链 {}", m.magnets_count), badge_colors.blue);
         } else if m.has_magnet {
-            push_badge("磁链", p.blue);
+            push_badge("磁链", badge_colors.blue);
         }
         if m.can_play {
-            push_badge("可播", p.purple);
+            push_badge("可播", badge_colors.purple);
         } else if m.tags.iter().any(|t| t.contains("高清")) {
-            push_badge("HD", p.accent);
+            push_badge("HD", badge_colors.accent);
         }
 
         // 封面右下角评分小胶囊
@@ -911,7 +926,10 @@ impl crate::ui::JavDbApp {
 
         // 第一行：番号（粗体强调色） + 右侧日期
         let code_font = app_theme::bold_font(14.5);
-        let code_text = truncate_chars(&m.code, 20);
+        let code_text = layout_text_lines(ui, &m.code, code_font.clone(), info_w, 1)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
         let code_rect = ui.painter().text(
             egui::pos2(left, y),
             Align2::LEFT_TOP,
@@ -919,7 +937,9 @@ impl crate::ui::JavDbApp {
             code_font,
             p.accent_text,
         );
-        let date_text = if m.release_date.len() >= 10 {
+        let date_text = if m.maker.is_empty() && m.actors.is_empty() {
+            String::new()
+        } else if m.release_date.len() >= 10 {
             m.release_date.chars().skip(5).take(5).collect::<String>()
         } else {
             m.release_date.clone()
@@ -1042,13 +1062,7 @@ pub(in crate::ui) fn layout_text_lines(
                 if w <= max_w {
                     break;
                 }
-                let new_len = last
-                    .char_indices()
-                    .rev()
-                    .nth(1)
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                last.truncate(new_len);
+                last.pop();
             }
             last.push('…');
         }

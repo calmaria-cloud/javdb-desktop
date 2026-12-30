@@ -32,7 +32,7 @@ impl crate::ui::JavDbApp {
                 let cur_label = SETTINGS_SECTIONS[self.settings_section].1;
                 ComboBox::from_id_salt("settings_quick_jump")
                     .width(168.0)
-                    .selected_text(format!("定位：{cur_label}"))
+                    .selected_text(format!("分类：{cur_label}"))
                     .show_ui(ui, |ui| {
                         for (i, (_, title, _)) in SETTINGS_SECTIONS.iter().enumerate() {
                             if ui
@@ -50,16 +50,26 @@ impl crate::ui::JavDbApp {
         }
 
         // 预留底部常驻操作栏高度与间距
-        let bottom_h = 56.0;
-        let total_h = ui.available_height();
-        let mid_h = (total_h - bottom_h - 34.0).max(160.0);
         let full_w = ui.available_width();
+        let mid_h = (ui.available_height() - 76.0).max(160.0);
+        // 窄窗和大字号用页头的分类下拉框，优先给表单和常驻保存栏留空间。
+        let body = egui::TextStyle::Body.resolve(ui.style()).size;
+        let show_nav = full_w >= 960.0 + (body - 14.0).max(0.0) * 20.0 && mid_h >= 440.0;
+        let jump = self.settings_target.take();
         let scroll_end = self.settings_scroll_end;
         self.settings_scroll_end = false;
 
         // 2. 中间左右分栏区域（整体不滚动）
-        ui.allocate_ui(Vec2::new(full_w, mid_h), |ui| {
-            ui.horizontal(|ui| {
+        let (content_rect, _) = ui.allocate_exact_size(Vec2::new(full_w, mid_h), Sense::hover());
+        // 表单是独立子区域。单个长字段不得扩大父布局并将底部的保存按钮推到屏幕之外。
+        let mut content = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(content_rect)
+                .layout(Layout::left_to_right(Align::Min)),
+        );
+        content.set_clip_rect(content.clip_rect().intersect(content_rect));
+        content.scope(|ui| {
+            if show_nav {
                 // 左列：固定宽 196px 二级分类导航
                 ui.allocate_ui_with_layout(
                     Vec2::new(196.0, mid_h),
@@ -73,7 +83,7 @@ impl crate::ui::JavDbApp {
                             .inner_margin(Margin::symmetric(10, 10))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.set_min_height(mid_h - 20.0);
+                                ui.set_min_height(mid_h - 22.0);
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new("设置分类")
@@ -105,70 +115,81 @@ impl crate::ui::JavDbApp {
                 );
 
                 ui.add_space(12.0);
+            }
 
-                // 右列：剩余宽度内独立垂直滚动，只渲染当前分类的卡片
-                let rem_w = (ui.available_width() - 14.0).max(220.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(rem_w, mid_h),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(rem_w);
-                        ui.set_min_height(mid_h);
-                        let mut sa = ScrollArea::vertical()
-                            .id_salt(("settings_content", self.settings_section))
-                            .auto_shrink([false, false]);
-                        if scroll_end {
-                            sa = sa.vertical_scroll_offset(99999.0);
-                        }
-                        sa.show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add_space(2.0);
-                            match self.settings_section {
-                                0 => {
-                                    self.settings_group_cookie(ui);
-                                    ui.add_space(12.0);
-                                    self.settings_group_app_jwt(ui);
-                                    ui.add_space(12.0);
-                                    self.settings_group_cred_security(ui);
+            // 右列：剩余宽度内独立垂直滚动，只渲染当前分类的卡片
+            let rem_w = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(rem_w, mid_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(rem_w);
+                    ui.set_min_height(mid_h);
+                    let mut sa = ScrollArea::vertical()
+                        .id_salt(("settings_content", self.settings_section))
+                        .auto_shrink([false, false]);
+                    if scroll_end {
+                        sa = sa.vertical_scroll_offset(99999.0);
+                    } else if matches!(
+                        jump,
+                        Some(SettingsTarget::Cookie | SettingsTarget::Downloader)
+                    ) {
+                        sa = sa.vertical_scroll_offset(0.0);
+                    }
+                    sa.show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 10.0).max(1.0));
+                        ui.add_space(2.0);
+                        match self.settings_section {
+                            0 => {
+                                self.settings_group_cookie(ui);
+                                ui.add_space(12.0);
+                                if jump == Some(SettingsTarget::AppLogin) {
+                                    ui.scroll_to_cursor(Some(Align::Min));
                                 }
-                                1 => {
-                                    self.settings_group_tunnel(ui);
-                                    ui.add_space(12.0);
-                                    self.settings_group_network(ui);
-                                    ui.add_space(12.0);
-                                    self.settings_group_line_health(ui);
-                                    ui.add_space(12.0);
-                                    self.settings_group_diagnostics(ui);
-                                }
-                                2 => {
-                                    self.settings_group_downloader(ui);
-                                    ui.add_space(12.0);
-                                    self.settings_group_auto_dl(ui);
-                                    ui.add_space(12.0);
-                                    self.settings_group_player_115(ui);
-                                }
-                                3 => {
-                                    self.settings_group_subs(ui);
-                                }
-                                4 => {
-                                    self.settings_group_appearance(ui);
-                                    ui.add_space(12.0);
-                                    self.settings_group_device_identity(ui);
-                                }
-                                5 => {
-                                    self.settings_group_backup(ui);
-                                    ui.add_space(12.0);
-                                    self.settings_group_webdav(ui);
-                                    ui.add_space(12.0);
-                                    self.settings_group_faq(ui);
-                                }
-                                _ => {}
+                                self.settings_group_app_jwt(ui);
+                                ui.add_space(12.0);
+                                self.settings_group_cred_security(ui);
                             }
-                            ui.add_space(6.0);
-                        });
-                    },
-                );
-            });
+                            1 => {
+                                self.settings_group_tunnel(ui);
+                                ui.add_space(12.0);
+                                if jump == Some(SettingsTarget::Network) {
+                                    ui.scroll_to_cursor(Some(Align::Min));
+                                }
+                                self.settings_group_network(ui);
+                                ui.add_space(12.0);
+                                self.settings_group_line_health(ui);
+                                ui.add_space(12.0);
+                                self.settings_group_diagnostics(ui);
+                            }
+                            2 => {
+                                self.settings_group_downloader(ui);
+                                ui.add_space(12.0);
+                                self.settings_group_auto_dl(ui);
+                                ui.add_space(12.0);
+                                self.settings_group_player_115(ui);
+                            }
+                            3 => {
+                                self.settings_group_subs(ui);
+                            }
+                            4 => {
+                                self.settings_group_appearance(ui);
+                                ui.add_space(12.0);
+                                self.settings_group_device_identity(ui);
+                            }
+                            5 => {
+                                self.settings_group_backup(ui);
+                                ui.add_space(12.0);
+                                self.settings_group_webdav(ui);
+                                ui.add_space(12.0);
+                                self.settings_group_faq(ui);
+                            }
+                            _ => {}
+                        }
+                        ui.add_space(6.0);
+                    });
+                },
+            );
         });
 
         // 3. 底部常驻操作栏（不在 ScrollArea 内）
@@ -183,33 +204,20 @@ impl crate::ui::JavDbApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.set_min_height(30.0);
-                // 右侧按钮区固定宽度，左侧提示占满剩余空间
-                let right_w = 370.0_f32.min(ui.available_width() * 0.55);
                 ui.horizontal(|ui| {
-                    let left_w = (ui.available_width() - right_w - 10.0).max(60.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(left_w, 32.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("当前分类：{sec_name}"))
-                                            .size(12.5)
-                                            .strong()
-                                            .color(p.accent_text),
-                                    );
-                                    ui.label(
-                                        RichText::new(
-                                            "· 草稿修改后点击右侧保存生效（主题切换即时生效）",
-                                        )
-                                        .size(11.5)
-                                        .color(p.text_dim),
-                                    );
-                                });
-                            });
-                        },
+                    ui.label(
+                        RichText::new(format!("当前分类：{sec_name}"))
+                            .size(12.5)
+                            .strong()
+                            .color(p.accent_text),
                     );
+                    if ui.available_width() >= 530.0 {
+                        ui.label(
+                            RichText::new("主题即时生效，其他修改请保存")
+                                .size(11.5)
+                                .color(p.text_dim),
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui_kit::draw_action_button(
                             ui,
@@ -319,7 +327,7 @@ impl crate::ui::JavDbApp {
     // ─────────────────────────────────────────────────────────────
 
     fn settings_group_tunnel(&mut self, ui: &mut Ui) {
-        let running = self.cfg.tunnel.enabled && self.cfg.tunnel.is_port_listening();
+        let running = self.cfg.tunnel.enabled && self.tunnel_online;
         ui_kit::section_card(
             ui,
             Icon::Globe,
@@ -334,16 +342,14 @@ impl crate::ui::JavDbApp {
             },
             |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    "普通用户保持关闭即可：优先使用上方「代理地址」（如 http://127.0.0.1:7890）或直接连接。如果你拥有自己的境外 VPS 与 SSH 密钥，可在此填写 SSH 信息开启本地 SOCKS5 转发隧道（账号密码/密钥请使用你自己的服务器）。SSH 主机留空时无法启动。",
-                );
+                ui.label("使用直连或下方的备用代理时，请保持关闭。使用自己的 SSH 服务器时，请填写主机、端口、用户名和私钥路径。");
                 ui.add_space(6.0);
                 ui.checkbox(
                     &mut self.settings_draft.tunnel.enabled,
                     "启用自建 VPS SSH 隧道（保存后生效）",
                 );
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("SSH 主机:");
                     ui.add(
                         TextEdit::singleline(&mut self.settings_draft.tunnel.ssh_host)
@@ -357,8 +363,10 @@ impl crate::ui::JavDbApp {
                     ui.label("用户:");
                     ui.add(
                         TextEdit::singleline(&mut self.settings_draft.tunnel.ssh_user)
-                            .desired_width(100.0),
+                            .desired_width(120.0),
                     );
+                });
+                ui.horizontal(|ui| {
                     ui.label("本地 SOCKS5 端口:");
                     ui.add(
                         egui::DragValue::new(&mut self.settings_draft.tunnel.local_port)
@@ -490,7 +498,7 @@ impl crate::ui::JavDbApp {
                     }
                 });
                 ui.add_space(8.0);
-                ui.label("备用代理（仅在上方未启用 RackNerd 隧道时生效）：");
+                ui.label("备用代理（关闭 SSH 隧道后生效）：");
                 let proxy_w = (ui.available_width() - 20.0).clamp(260.0, 560.0);
                 ui.add(
                     TextEdit::singleline(&mut self.settings_draft.proxy)
@@ -537,24 +545,19 @@ impl crate::ui::JavDbApp {
             ui,
             Icon::User,
             "Cookie 登录态",
-            "用于搜索、解锁会员内容、显示完整磁链与想看/看过同步（Windows DPAPI 加密存储）",
+            "用于搜索、查看完整磁链和同步想看或看过的影片。凭证加密保存在本机。",
             |ui| {},
             |ui| {
                 ui.set_width(ui.available_width());
-                ui.label("获取方法：浏览器登录 JavDB 后 → F12 → Network 任选一个请求 → 复制请求头 Cookie 整串粘贴到下方；\n也支持直接粘贴 Cookie 导出扩展生成的 JSON 数组。Cookie 将使用 Windows DPAPI 加密存储在本机。");
+                ui.label("浏览器登录 JavDB 后，可在开发者工具的「网络」面板中复制本站请求头的 Cookie，或导入浏览器导出的文件。");
                 ui.add_space(6.0);
-                let ck_w = (ui.available_width() - 20.0).max(300.0);
-                ui.add(
-                    TextEdit::multiline(&mut self.cookie_draft)
-                        .desired_width(ck_w)
-                        .desired_rows(5)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text("_jdb_session=xxxx; locale=zh-CN; over18=1"),
-                );
+                ui_kit::cookie_editor(ui, &mut self.cookie_draft, 5);
                 ui.add_space(6.0);
+                ui.label("从 Cookie 文件导入:");
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("从 Cookie 文件导入:");
-                    ui.add(TextEdit::singleline(&mut self.cookie_file_path).desired_width(360.0));
+                    let w = (ui.available_width() - 210.0).clamp(200.0, 720.0);
+                    ui.add(TextEdit::singleline(&mut self.cookie_file_path).desired_width(w))
+                        .on_hover_text(&self.cookie_file_path);
                     if ui_kit::draw_action_button(
                         ui,
                         Some(Icon::Upload),
@@ -697,7 +700,7 @@ impl crate::ui::JavDbApp {
                     ui.add(
                         TextEdit::singleline(&mut self.app_login_pwd_draft)
                             .password(true)
-                            .desired_width(180.0),
+                            .desired_width((ui.available_width() - 12.0).min(220.0)),
                     );
                 });
                 ui.horizontal(|ui| {
@@ -762,7 +765,7 @@ impl crate::ui::JavDbApp {
                         Some(Icon::X),
                         "退出 App JWT 登录",
                         BtnKind::Danger,
-                        true,
+                        has_jwt,
                     )
                     .clicked()
                     {
@@ -826,14 +829,14 @@ impl crate::ui::JavDbApp {
                             );
                         });
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.checkbox(
                         &mut self.settings_draft.download.auto_rename,
                         "完成后按「[番号] 标题」重命名",
                     );
                     ui.checkbox(
                         &mut self.settings_draft.download.write_nfo,
-                        "完成后生成 NFO + 海报（番号.nfo / 番号-poster.jpg）",
+                        "完成后生成 NFO 和海报",
                     );
                 });
                 match self.settings_draft.download.client.as_str() {
@@ -845,6 +848,8 @@ impl crate::ui::JavDbApp {
                                     .desired_width(230.0)
                                     .hint_text("http://127.0.0.1:8080"),
                             );
+                        });
+                        ui.horizontal(|ui| {
                             ui.label("用户名:");
                             ui.add(
                                 TextEdit::singleline(&mut self.settings_draft.download.qb_username)
@@ -864,12 +869,13 @@ impl crate::ui::JavDbApp {
                                     .desired_width(120.0)
                                     .hint_text("javdb"),
                             );
-                            ui.label("保存路径（留空用默认）:");
+                            ui.label("保存路径:");
                             ui.add(
                                 TextEdit::singleline(
                                     &mut self.settings_draft.download.qb_save_path,
                                 )
-                                .desired_width(340.0),
+                                .desired_width((ui.available_width() - 12.0).min(480.0))
+                                .hint_text("留空使用默认路径"),
                             );
                         });
                         ui.label(RichText::new("提示：qBittorrent → 工具 → 选项 → Web UI 需启用 Web 用户界面；若开启「Host header 验证」，需在「服务器域名」加入 127.0.0.1 或关闭该验证。").size(11.0).color(c_text_dim()));
@@ -882,6 +888,8 @@ impl crate::ui::JavDbApp {
                                     .desired_width(300.0)
                                     .hint_text("http://127.0.0.1:6800/jsonrpc"),
                             );
+                        });
+                        ui.horizontal(|ui| {
                             ui.label("RPC Secret:");
                             ui.add(
                                 TextEdit::singleline(&mut self.aria2_token_draft)
@@ -936,18 +944,20 @@ impl crate::ui::JavDbApp {
                         &mut self.settings_draft.auto_download.daily_limit,
                         1..=100,
                     ));
-                    ui.checkbox(
-                        &mut self.settings_draft.auto_download.skip_downloaded,
-                        "跳过已下载/已自动下发过的番号",
-                    );
                 });
+                ui.checkbox(
+                    &mut self.settings_draft.auto_download.skip_downloaded,
+                    "跳过已下载或已自动下发的番号",
+                );
                 ui.horizontal_wrapped(|ui| {
                     ui.label("失败重试次数（暂缺磁链/网络错误）:");
                     ui.add(Slider::new(
                         &mut self.settings_draft.auto_download.max_retries,
                         0..=8,
                     ));
-                    ui.label("基础退避（分钟）:");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("重试间隔基数（分钟）:");
                     ui.add(
                         Slider::new(
                             &mut self.settings_draft.auto_download.retry_base_minutes,
@@ -1013,10 +1023,12 @@ impl crate::ui::JavDbApp {
             |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label("播放器路径（留空自动找 mpv/VLC/PotPlayer）:");
+                    ui.label("播放器路径:");
+                    let w = (ui.available_width() - 110.0).min(480.0);
                     ui.add(
                         TextEdit::singleline(&mut self.settings_draft.player_ext.path)
-                            .desired_width(280.0),
+                            .desired_width(w)
+                            .hint_text("留空自动查找 mpv、VLC 或 PotPlayer"),
                     );
                     if ui_kit::draw_action_button(
                         ui,
@@ -1045,14 +1057,12 @@ impl crate::ui::JavDbApp {
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("115 Cookie（用于推送到 115 离线）:");
+                    ui.label("115 Cookie:");
                     ui.add(
                         TextEdit::singleline(&mut self.offline_115_cookie_draft)
                             .desired_width(420.0)
                             .password(true)
-                            .hint_text(
-                                "UID=...; CID=...（优先存入 Windows 凭据管理器，绝不落明文）",
-                            ),
+                            .hint_text("UID=…; CID=…"),
                     );
                 });
                 ui.label(RichText::new("提示：115 离线下载 Cookie 可从浏览器登录 115.com 后 F12 复制；推送在详情页磁链或磁力收藏页「推送 115」按钮。").size(11.0).color(c_text_dim()));
@@ -1243,29 +1253,38 @@ impl crate::ui::JavDbApp {
         }
 
         ui.add_space(12.0);
-        // 自动更新
+        // 检查、下载、重启分别由用户确认。
         ui_kit::section_card(
             ui,
             Icon::Cloud,
-            "客户端自动更新",
-            "检查新版本、下载 SHA-256 校验更新包并重启应用",
+            "客户端更新",
+            "手动检查新版本。下载前验证清单签名，下载后核对文件。",
             |ui| {},
             |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label("更新清单 URL:");
-                    let w = (ui.available_width() - 150.0).clamp(220.0, 480.0);
-                    ui.add(
+                    let w = (ui.available_width() - 120.0).clamp(220.0, 680.0);
+                    let address = ui.add_enabled(
+                        !self.update_checking && !self.update_staging,
                         TextEdit::singleline(&mut self.settings_draft.update.update_manifest_url)
                             .desired_width(w)
-                            .hint_text("https://example.com/manifest.json（可选）"),
+                            .hint_text("留空使用默认更新地址"),
                     );
+                    address
+                        .clone()
+                        .on_hover_text(&self.settings_draft.update.update_manifest_url);
+                    if address.changed() {
+                        self.update_info = None;
+                        self.update_staged_exe = None;
+                        self.update_check_msg = None;
+                    }
                     if ui_kit::draw_action_button(
                         ui,
                         Some(Icon::Refresh),
                         "检查更新",
                         BtnKind::Secondary,
-                        !self.update_checking,
+                        !self.update_checking && !self.update_staging,
                     )
                     .clicked()
                     {
@@ -1281,7 +1300,9 @@ impl crate::ui::JavDbApp {
                     .size(11.0)
                     .color(c_text_dim()),
                 );
-                if let Some(msg) = &self.update_check_msg {
+                if self.update_checking {
+                    ui.label("正在检查更新…");
+                } else if let Some(msg) = &self.update_check_msg {
                     ui.label(msg.clone());
                 }
                 if let Some(info) = self.update_info.clone() {
@@ -1323,28 +1344,45 @@ impl crate::ui::JavDbApp {
         );
 
         if check_update {
-            self.settings_draft.update.update_manifest_url = self
-                .settings_draft
-                .update
-                .update_manifest_url
-                .trim()
-                .to_string();
-            self.cfg.update.update_manifest_url =
-                self.settings_draft.update.update_manifest_url.clone();
-            let _ = save_config(&self.cfg);
-            self.update_checking = true;
-            let _ = self.cmd_tx.send(WorkerCmd::CheckUpdate {
-                manifest_url: self.cfg.update.update_manifest_url.clone(),
-                proxy: self.cfg.proxy.clone(),
-            });
+            self.update_info = None;
+            self.update_staged_exe = None;
+            self.update_check_msg = None;
+            let address = self.settings_draft.update.update_manifest_url.trim();
+            let mut next = self.cfg.clone();
+            next.update.update_manifest_url = if address.is_empty() {
+                next.update_default_manifest.clone()
+            } else {
+                address.to_owned()
+            };
+            if let Err(e) = save_config(&next) {
+                self.update_check_msg = Some(format!("无法保存更新地址：{e}"));
+            } else {
+                self.cfg = next;
+                self.settings_draft.update = self.cfg.update.clone();
+                self.update_checking = self
+                    .cmd_tx
+                    .send(WorkerCmd::CheckUpdate {
+                        manifest_url: self.cfg.update.update_manifest_url.clone(),
+                        proxy: self.cfg.proxy.clone(),
+                    })
+                    .is_ok();
+                if !self.update_checking {
+                    self.update_check_msg = Some("更新服务未启动，请重启客户端后重试".into());
+                }
+            }
         }
         if download_update {
             if let Some(info) = self.update_info.clone() {
-                self.update_staging = true;
-                let _ = self.cmd_tx.send(WorkerCmd::DownloadAndStageUpdate {
-                    info,
-                    proxy: self.cfg.proxy.clone(),
-                });
+                self.update_staging = self
+                    .cmd_tx
+                    .send(WorkerCmd::DownloadAndStageUpdate {
+                        info,
+                        proxy: self.cfg.proxy.clone(),
+                    })
+                    .is_ok();
+                if !self.update_staging {
+                    self.toast("更新服务未启动，请重启客户端后重试");
+                }
             }
         }
         if restart_update {
@@ -1540,7 +1578,7 @@ impl crate::ui::JavDbApp {
                     ui.add(
                         TextEdit::singleline(&mut self.settings_draft.backup_ssh_target)
                             .desired_width(190.0)
-                            .hint_text("user@your-vps.com 或 SSH 别名"),
+                            .hint_text("user@host 或别名"),
                     );
                     ui.label("远端目录:");
                     ui.add(
@@ -1574,7 +1612,7 @@ impl crate::ui::JavDbApp {
                         TextEdit::singleline(&mut self.backup_pwd_input)
                             .password(true)
                             .desired_width(200.0)
-                            .hint_text("Argon2id 带随机盐加密，换机恢复需同一密码"),
+                            .hint_text("恢复时需相同密码"),
                     );
                     if self.misc_task_busy {
                         ui.spinner();
@@ -1823,24 +1861,24 @@ impl crate::ui::JavDbApp {
         ui_kit::section_card(
             ui,
             Icon::Refresh,
-            "自动更新与维护",
-            "保持软件处于最新稳定版本，升级包均经过 Ed25519 签名与 SHA-256 双重校验",
+            "更新与维护",
+            "在「外观与系统」中手动检查客户端更新",
             |ui| {},
             |ui| {
                 ui.set_width(ui.available_width());
-                let mut auto_u = self.cfg.auto_check_update;
-                if ui
-                    .checkbox(
-                        &mut auto_u,
-                        "启动时自动在后台检查新版本（有新版本时在顶栏显示更新按钮）",
-                    )
-                    .changed()
-                {
-                    self.cfg.auto_check_update = auto_u;
-                    self.settings_draft.auto_check_update = auto_u;
-                    let _ = save_config(&self.cfg);
-                }
                 ui.horizontal_wrapped(|ui| {
+                    if ui_kit::draw_action_button(
+                        ui,
+                        Some(Icon::Refresh),
+                        "前往客户端更新",
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.settings_section = 4;
+                        self.settings_scroll_end = true;
+                    }
                     if ui_kit::draw_action_button(
                         ui,
                         Some(Icon::Folder),
@@ -2095,9 +2133,7 @@ impl crate::ui::JavDbApp {
                         ui.add(
                             TextEdit::singleline(&mut self.settings_draft.webdav.base_url)
                                 .desired_width(360.0)
-                                .hint_text(
-                                    "https://dav.jianguoyun.com/dav/ （请填已存在的上级目录）",
-                                ),
+                                .hint_text("https://dav.jianguoyun.com/dav/"),
                         );
                         ui.end_row();
                         ui.label("用户名/邮箱：");
@@ -2112,7 +2148,7 @@ impl crate::ui::JavDbApp {
                             TextEdit::singleline(&mut self.webdav_password_draft)
                                 .password(true)
                                 .desired_width(280.0)
-                                .hint_text("坚果云请用「第三方应用密码」，不是登录密码"),
+                                .hint_text("坚果云第三方应用密码"),
                         );
                         ui.end_row();
                         ui.label("云端子目录：");
@@ -2150,7 +2186,7 @@ impl crate::ui::JavDbApp {
                         ui.label("自签名证书：");
                         ui.checkbox(
                             &mut self.settings_draft.webdav.accept_invalid_certs,
-                            "允许自签 HTTPS 证书（仅限你自己内网 NAS 使用）",
+                            "允许自签 HTTPS 证书（仅限自有内网 NAS）",
                         );
                         ui.end_row();
                     });

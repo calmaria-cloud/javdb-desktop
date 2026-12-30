@@ -1,125 +1,142 @@
-﻿# 构建 Release + 发行压缩包 + NSIS 安装包 + 本地更新清单（manifest.json）
+﻿# 本地试用包默认不签名。正式候选由 finalize_signed_release.ps1 调用此脚本一次生成。
+[CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
-    [string]$UpdateBaseUrl = "",   # 若填写，例如 https://example.com/javdb/，则生成可线上使用的 manifest.json（含 sha256）
-    [switch]$NoSign                # 传 -NoSign 可跳过内部 exe 代码签名（默认签名，确保安装包内部 exe 与 zip 内 exe 均带签名）
+    [string]$Version,
+    [string]$UpdateBaseUrl,
+    [switch]$NoSign,
+    [switch]$ReleaseCandidate,
+    [string]$CertificateThumbprint,
+    [switch]$CheckOnly
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-Set-Location $root
 
-$vcvars = "E:\VSBT\VC\Auxiliary\Build\vcvars64.bat"
-if (-not (Test-Path $vcvars)) {
-    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) {
-        $found = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find "VC\Auxiliary\Build\vcvars64.bat" | Select-Object -First 1
-        if ($found) { $vcvars = $found }
+function Get-DesktopReleasePlan {
+    param([string[]]$CargoLines, [string]$RequestedVersion, [string]$BaseUrl, [switch]$Candidate, [switch]$Unsigned)
+
+    # 只读取 [package] 的版本，不能把依赖项版本或命令行版本写进更新清单。
+    $inPackage = $false
+    $cargoVersion = ""
+    foreach ($line in $CargoLines) {
+        if ($line -match '^\s*\[') { $inPackage = $line -match '^\s*\[package\]\s*(?:#.*)?$' }
+        if ($inPackage -and $line -match '^\s*version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*(?:#.*)?$') {
+            $cargoVersion = $Matches[1]
+            break
+        }
+    }
+    if (-not $cargoVersion -or ([version]$cargoVersion).ToString() -cne $cargoVersion) {
+        throw "无法确认 Cargo.toml 的三段式正式版本号。"
+    }
+    if ($RequestedVersion -and $RequestedVersion -cne $cargoVersion) {
+        throw "版本不一致。Cargo.toml 为 $cargoVersion，打包参数为 $RequestedVersion。"
+    }
+    $expectedBase = "https://github.com/calmaria-cloud/javdb-desktop/releases/download/v$cargoVersion"
+    if ($BaseUrl) {
+        # 兼容旧参数，但不能为旧服务器或其他版本签署正式更新。
+        if ($BaseUrl.TrimEnd('/') -cne $expectedBase) { throw "更新地址必须为 $expectedBase/" }
+        $Candidate = $true
+    }
+    if ($Candidate -and $Unsigned) { throw "正式候选不能跳过签名。" }
+    if ($Candidate -and [version]$cargoVersion -le [version]"1.1.1") {
+        throw "历史更新源已发放 v1.1.1。正式候选版本号必须高于 1.1.1。"
+    }
+    return [pscustomobject]@{
+        Version = $cargoVersion
+        Candidate = [bool]$Candidate
+        CandidateUrl = "$expectedBase/javdb-desktop-v$cargoVersion-win64.zip"
     }
 }
-if (-not (Test-Path $vcvars)) { throw "找不到 vcvars64.bat（请安装 Visual Studio C++ 工具链或通过 vswhere 可发现）" }
-$env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "javdb-target"
-$cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 
-Write-Host "==> 编译 release（$Version）…" -ForegroundColor Cyan
-$cargoCommand = ('"' + $vcvars + '" >nul 2>&1 && set "PATH=' + $cargoBin + ';%PATH%" && set "CARGO_TARGET_DIR=' + $env:CARGO_TARGET_DIR + '" && cargo build --release')
-cmd.exe /d /s /c $cargoCommand
-if ($LASTEXITCODE -ne 0) { throw "cargo build --release 失败" }
-
-$releaseExe = Join-Path $env:CARGO_TARGET_DIR "release\javdb-desktop.exe"
-if (-not $NoSign) {
-    Write-Host "==> 先给内部 release exe 签名（确保 zip 与 NSIS 内嵌 exe 均带签名）…" -ForegroundColor Cyan
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\sign_and_verify.ps1" -CreateSelfSigned -ExePath $releaseExe -Version $Version
-    if ($LASTEXITCODE -ne 0) { throw "内部 release exe 签名失败" }
-}
-$dist = Join-Path $root "dist"
-New-Item -ItemType Directory -Force -Path $dist | Out-Null
-$mainDistExe = Join-Path $dist "javdb-desktop.exe"
-$locked = $false
-if (Test-Path -LiteralPath $mainDistExe) {
-    try {
-        $fs = [System.IO.File]::Open($mainDistExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-        $fs.Close()
-    } catch {
-        $locked = $true
-    }
-}
-if ($locked) {
-    Write-Warning "dist\javdb-desktop.exe 正被运行中的实例占用（不强行结束用户进程），本次改用版本号文件名打包"
-    $releaseExe = Join-Path $dist "javdb-desktop-v$Version.exe"
-    Copy-Item (Join-Path $env:CARGO_TARGET_DIR "release\javdb-desktop.exe") $releaseExe -Force
-} else {
-    Copy-Item $releaseExe $mainDistExe -Force
-}
-Copy-Item (Join-Path $root "README.md") (Join-Path $dist "README.md") -Force
-
-# 1) zip 便携包
+$cargoLines = Get-Content -LiteralPath (Join-Path $root "Cargo.toml") -Encoding UTF8
+$plan = Get-DesktopReleasePlan $cargoLines $Version $UpdateBaseUrl -Candidate:$ReleaseCandidate -Unsigned:$NoSign
+$Version = $plan.Version
+$ReleaseCandidate = $plan.Candidate
 $zipName = "javdb-desktop-v$Version-win64.zip"
-$zipPath = Join-Path $dist $zipName
-if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-$stage = Join-Path $env:TEMP "javdb_pkg_$Version"
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-New-Item -ItemType Directory -Path $stage | Out-Null
-Copy-Item $releaseExe (Join-Path $stage "javdb-desktop.exe")
-Copy-Item (Join-Path $root "README.md") (Join-Path $stage "README.md")
-if (Test-Path (Join-Path $root "LICENSE")) { Copy-Item (Join-Path $root "LICENSE") (Join-Path $stage "LICENSE") }
-if (Test-Path (Join-Path $root "CHANGELOG.md")) { Copy-Item (Join-Path $root "CHANGELOG.md") (Join-Path $stage "CHANGELOG.md") }
-if (Test-Path (Join-Path $root "THIRD_PARTY_NOTICES.txt")) { Copy-Item (Join-Path $root "THIRD_PARTY_NOTICES.txt") (Join-Path $stage "THIRD_PARTY_NOTICES.txt") }
-Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
-Write-Host "已生成便携包：$zipPath"
-
-# 2) NSIS 安装包
-$makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
-if (-not (Test-Path $makensis)) { $makensis = "C:\Program Files\NSIS\makensis.exe" }
-if (Test-Path $makensis) {
-    $setupName = "javdb-desktop-v$Version-setup.exe"
-    $setupPath = Join-Path $dist $setupName
-    & $makensis /V2 /DVERSION=$Version /DINSTALL_EXE="$releaseExe" /DINSTALL_README="$root\README.md" /DINSTALL_LICENSE="$root\LICENSE" /DINSTALL_THIRD_PARTY="$root\THIRD_PARTY_NOTICES.txt" /DOUT_EXE="$setupPath" "$root\installer.nsi"
-    if ($LASTEXITCODE -ne 0) { throw "NSIS 打包失败" }
-    if (-not $NoSign) {
-        Write-Host "==> 给安装程序本体签名（与内置 exe 使用同一证书）…" -ForegroundColor Cyan
-        $pfx = Join-Path $root "javdb-dev-codesign.pfx"
-        if (-not (Test-Path $pfx)) { throw "找不到内部代码签名 PFX：$pfx" }
-        powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\sign_and_verify.ps1" `
-            -PfxPath $pfx -PfxPassword "javdb_dev_sign" -SignInstaller -Version $Version -ExePath $releaseExe
-        if ($LASTEXITCODE -ne 0) { throw "安装程序签名失败" }
+$setupName = "javdb-desktop-v$Version-setup.exe"
+if ($ReleaseCandidate) {
+    if ($env:JAVDB_DEFAULT_UPDATE_URL -and $env:JAVDB_DEFAULT_UPDATE_URL -cne "https://github.com/calmaria-cloud/javdb-desktop/releases/latest/download/manifest.json") {
+        throw "正式候选不能覆盖 GitHub 默认更新源。"
     }
-    Write-Host "已生成安装包：$setupPath"
-} else {
-    Write-Warning "未安装 NSIS（winget install NSIS.NSIS），跳过安装包构建"
+} elseif ($CertificateThumbprint) {
+    throw "仅正式候选需要签名证书。"
 }
 
-# 3) manifest.json（供客户端「检查更新」使用）
-$hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-$baseUrl = if ($UpdateBaseUrl) { $UpdateBaseUrl.TrimEnd([char]0x2f) } else { "" }
-$url = if ($baseUrl) { $baseUrl + "/" + $zipName } else { "" }
-$manifest = [ordered]@{
-    version = $Version
-    url     = $url
-    sha256  = $hash
-    notes   = "JavDB Desktop v$Version"
+# 无副作用的检查入口，不编译、不读证书和私钥、不写入文件。
+if ($CheckOnly) { return $plan }
+
+function Set-PackageSignature([string]$Path, $Certificate) {
+    $signature = Set-AuthenticodeSignature -LiteralPath $Path -Certificate $Certificate -HashAlgorithm SHA256
+    if ($signature.SignerCertificate.Thumbprint -ne $Certificate.Thumbprint -or $signature.Status -in @("HashMismatch", "NotSigned")) {
+        throw "签名校验失败。$Path"
+    }
+    if ($signature.Status -ne "Valid") { Write-Warning "Windows 未确认签名信任链。$Path ($($signature.Status))" }
 }
+
+$makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+if (-not (Test-Path -LiteralPath $makensis)) { $makensis = "C:\Program Files\NSIS\makensis.exe" }
+$hasNsis = Test-Path -LiteralPath $makensis -PathType Leaf
+if ($ReleaseCandidate) {
+    if (-not $hasNsis) { throw "生成正式候选需要 NSIS。" }
+    # 在系统证书存储中签名，不创建、更换或导出签名证书。
+    $certs = @(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object {
+        if ($CertificateThumbprint) { $_.Thumbprint -eq $CertificateThumbprint }
+        else { $_.Subject -eq "CN=JavDB Desktop Dev" }
+    })
+    if ($certs.Count -ne 1) { throw "找不到唯一的代码签名证书。请用 -CertificateThumbprint 指定已安装的证书。" }
+    $cert = $certs[0]
+}
+
+# 复用项目的 MSVC 入口。签名只改动本次新建目录中的副本，保留 Cargo 输出。
+$target = "x86_64-pc-windows-msvc"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\cargo-msvc.ps1" build --release --locked --bin javdb-desktop --target $target
+if ($LASTEXITCODE -ne 0) { throw "Cargo 编译失败。" }
+$builtExe = Join-Path $env:LOCALAPPDATA "javdb-target\$target\release\javdb-desktop.exe"
+if ((Get-Item -LiteralPath $builtExe).VersionInfo.ProductVersion -cne $Version) { throw "编译产物版本与 Cargo.toml 不一致。" }
+
+$kind = if ($ReleaseCandidate) { "candidate" } else { "local" }
+$id = [guid]::NewGuid().ToString("N")
+$stage = Join-Path $root "dist\payload-v$Version-$id"
+$dist = Join-Path $root "dist\$kind-v$Version-$id"
+New-Item -ItemType Directory -Path $stage, $dist | Out-Null
+$exe = Join-Path $stage "javdb-desktop.exe"
+Copy-Item -LiteralPath $builtExe -Destination $exe
+if ($ReleaseCandidate) { Set-PackageSignature $exe $cert }
+foreach ($file in @("README.md", "LICENSE", "CHANGELOG.md", "THIRD_PARTY_NOTICES.txt")) {
+    Copy-Item -LiteralPath (Join-Path $root $file) -Destination $stage
+}
+$zipPath = Join-Path $dist $zipName
+Compress-Archive -LiteralPath (Get-ChildItem -LiteralPath $stage -File).FullName -DestinationPath $zipPath -CompressionLevel Optimal
+
+if ($hasNsis) {
+    $setupPath = Join-Path $dist $setupName
+    & $makensis /V2 /DVERSION=$Version /DINSTALL_EXE="$exe" /DINSTALL_README="$stage\README.md" /DINSTALL_LICENSE="$stage\LICENSE" /DINSTALL_THIRD_PARTY="$stage\THIRD_PARTY_NOTICES.txt" /DOUT_EXE="$setupPath" "$root\installer.nsi"
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setupPath -PathType Leaf)) { throw "NSIS 打包失败。" }
+    if ($ReleaseCandidate) { Set-PackageSignature $setupPath $cert }
+} else {
+    Write-Warning "未安装 NSIS，仅生成本地便携包。"
+}
+
+$hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $manifestPath = Join-Path $dist "manifest.json"
-$manifest | ConvertTo-Json | Set-Content $manifestPath -Encoding UTF8
-$signer = Join-Path $PSScriptRoot "update_signer.py"
-if ($url) {
-    Write-Host "==> 使用现有发布私钥签署 manifest（包含 sig 与 sig_v2）…" -ForegroundColor Cyan
-    python $signer --sign-file $manifestPath
-    if ($LASTEXITCODE -ne 0) { throw "manifest 签名失败。请恢复与客户端内置公钥匹配的发布私钥" }
+if ($ReleaseCandidate) {
+    python "$PSScriptRoot\update_signer.py" --version $Version --url $plan.CandidateUrl --sha256 $hash --notes "JavDB Desktop v$Version" --out $manifestPath
+    if ($LASTEXITCODE -ne 0) { throw "更新清单签名失败，本次文件不能发布。" }
 } else {
-    Write-Warning "未提供 UpdateBaseUrl，manifest 未签名且不能用于正式更新发布"
+    [ordered]@{ version = $Version; url = ""; sha256 = $hash; notes = "本地试用，未签名" } |
+        ConvertTo-Json | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+    Write-Warning "本地试用包与清单未签名，不能发布。"
 }
-Write-Host "manifest.json 已生成（sha256=$hash）。"
 
-# 4) SHA-256 校验文件（同时保留通用文件名和版本化文件名）
-$sumLines = @()
-$sumLines += "$((Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower())  $zipName"
-if (Test-Path $setupPath) {
-    $sumLines += "$((Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLower())  $setupName"
-}
-$sumLines += "$((Get-FileHash $manifestPath -Algorithm SHA256).Hash.ToLower())  manifest.json"
+$sumLines = @("$hash  $zipName")
+if ($hasNsis) { $sumLines += "$((Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant())  $setupName" }
+$sumLines += "$((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant())  manifest.json"
 $sumText = ($sumLines -join [Environment]::NewLine) + [Environment]::NewLine
-[System.IO.File]::WriteAllText((Join-Path $dist "SHA256SUMS.txt"), $sumText, [System.Text.UTF8Encoding]::new($false))
-[System.IO.File]::WriteAllText((Join-Path $dist "SHA256SUMS-v$Version.txt"), $sumText, [System.Text.UTF8Encoding]::new($false))
-Write-Host "SHA256SUMS.txt 与 SHA256SUMS-v$Version.txt 已生成。"
-
+foreach ($file in @("SHA256SUMS.txt", "SHA256SUMS-v$Version.txt")) {
+    [System.IO.File]::WriteAllText((Join-Path $dist $file), $sumText, [System.Text.UTF8Encoding]::new($false))
+}
+if ($ReleaseCandidate) {
+    python "$PSScriptRoot\verify_update_release.py" $dist
+    if ($LASTEXITCODE -ne 0) { throw "签名或文件核对失败，本次文件不能发布。" }
+}
+Write-Host "本地打包完成，未上传。文件位于 $dist"

@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+pub const GITHUB_UPDATE_MANIFEST: &str =
+    "https://github.com/calmaria-cloud/javdb-desktop/releases/latest/download/manifest.json";
+pub const LEGACY_UPDATE_MANIFEST: &str = "https://192.227.215.168:8447/manifest.json";
+
+fn default_update_manifest() -> &'static str {
+    option_env!("JAVDB_DEFAULT_UPDATE_URL").unwrap_or(GITHUB_UPDATE_MANIFEST)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -72,10 +80,7 @@ impl Default for AppConfig {
             update: UpdateConfig::default(),
             media_library: MediaLibraryConfig::default(),
             player_ext: PlayerExtConfig::default(),
-            // 官方社区更新发布源；二次打包发行者可在构建时通过环境变量 JAVDB_DEFAULT_UPDATE_URL 覆盖为自己的更新源
-            update_default_manifest: option_env!("JAVDB_DEFAULT_UPDATE_URL")
-                .unwrap_or("https://192.227.215.168:8447/manifest.json")
-                .to_string(),
+            update_default_manifest: default_update_manifest().to_owned(),
             onboarding_done: false,
             auto_check_update: true,
             backup_ssh_target: String::new(),
@@ -293,6 +298,7 @@ impl Default for ClipboardConfig {
 pub struct UpdateConfig {
     pub update_manifest_url: String,
     pub last_check_at: u64,
+    pub legacy_source_migrated: bool,
 }
 
 impl Default for UpdateConfig {
@@ -300,6 +306,7 @@ impl Default for UpdateConfig {
         Self {
             update_manifest_url: String::new(),
             last_check_at: 0,
+            legacy_source_migrated: false,
         }
     }
 }
@@ -420,6 +427,22 @@ impl Default for SubConfig {
 }
 
 impl AppConfig {
+    /// 首版将默认地址和实际地址都写进配置。只迁移一次，允许用户之后手动选回兼容地址。
+    fn prepare_update_source(&mut self) {
+        if !self.update.legacy_source_migrated {
+            if self.update_default_manifest.trim() == LEGACY_UPDATE_MANIFEST {
+                self.update_default_manifest = default_update_manifest().to_owned();
+            }
+            if self.update.update_manifest_url.trim() == LEGACY_UPDATE_MANIFEST {
+                self.update.update_manifest_url = self.update_default_manifest.clone();
+            }
+            self.update.legacy_source_migrated = true;
+        }
+        if self.update.update_manifest_url.trim().is_empty() {
+            self.update.update_manifest_url = self.update_default_manifest.clone();
+        }
+    }
+
     pub fn has_legacy_secrets(&self) -> bool {
         [
             &self.cookie_enc,
@@ -875,9 +898,16 @@ pub fn load_config() -> AppConfig {
     load_config_from(&config_path())
 }
 
+pub fn load_config_from(path: &std::path::Path) -> AppConfig {
+    let mut cfg = read_cached_config(path);
+    // 不为更新地址单独重写用户文件；下次正常保存时一并持久化。
+    cfg.prepare_update_source();
+    cfg
+}
+
 /// 带文件签名缓存的配置读取：热路径（代理/App 请求/图片导出）不再每次读盘反序列化；
 /// 一旦文件大小或修改时间变化（外部编辑器改写等）立即自动重读。
-pub fn load_config_from(path: &std::path::Path) -> AppConfig {
+fn read_cached_config(path: &std::path::Path) -> AppConfig {
     let sig = config_file_sig(path);
     if let Some(s) = sig {
         if let Ok(cache) = config_cache().lock() {
@@ -938,6 +968,60 @@ pub(crate) fn save_config_to(path: &std::path::Path, cfg: &AppConfig) -> Result<
 mod tests {
     use super::*;
     static CONFIG_CRED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn update_source_migrates_once_without_touching_saved_data() {
+        let dir = std::env::temp_dir().join(crate::device_store::random_uuid_v4());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let default = default_update_manifest();
+        assert_eq!(load_config_from(&path).update.update_manifest_url, default);
+        assert!(!path.exists());
+        let old = serde_json::json!({
+            "update_default_manifest": LEGACY_UPDATE_MANIFEST,
+            "update": {"update_manifest_url": LEGACY_UPDATE_MANIFEST, "last_check_at": 777},
+            "auto_check_update": false, "columns": 7
+        })
+        .to_string();
+        fs::write(&path, &old).unwrap();
+        let mut cfg = load_config_from(&path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        assert_eq!(cfg.update_default_manifest, default);
+        assert_eq!(cfg.update.update_manifest_url, default);
+        assert_eq!(cfg.update.last_check_at, 777);
+        assert!(!cfg.auto_check_update);
+        assert_eq!(cfg.columns, 7);
+        cfg.update.update_manifest_url = LEGACY_UPDATE_MANIFEST.into();
+        save_config_to(&path, &cfg).unwrap();
+        let copy = dir.join("reloaded.json");
+        fs::copy(&path, &copy).unwrap();
+        assert_eq!(
+            load_config_from(&copy).update.update_manifest_url,
+            LEGACY_UPDATE_MANIFEST
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn custom_and_empty_update_sources_are_preserved() {
+        let custom = "https://example.org/updates/manifest.json";
+        let explicit = format!("{LEGACY_UPDATE_MANIFEST}?channel=test");
+        for (base, active, expected) in [
+            (custom, "", custom),
+            (custom, LEGACY_UPDATE_MANIFEST, custom),
+            (LEGACY_UPDATE_MANIFEST, explicit.as_str(), explicit.as_str()),
+            (LEGACY_UPDATE_MANIFEST, custom, custom),
+            (LEGACY_UPDATE_MANIFEST, "", default_update_manifest()),
+            ("", "", ""),
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.update_default_manifest = base.into();
+            cfg.update.update_manifest_url = active.into();
+            cfg.prepare_update_source();
+            cfg.prepare_update_source();
+            assert_eq!(cfg.update.update_manifest_url, expected);
+        }
+    }
 
     #[test]
     fn damaged_config_is_never_overwritten_by_defaults() {

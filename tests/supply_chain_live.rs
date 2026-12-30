@@ -1,71 +1,48 @@
 //! 供应链安全与云备份实机验证（默认 #[ignore] 单独手动执行）。
 
-use javdb_desktop::updater;
+use javdb_desktop::{config::GITHUB_UPDATE_MANIFEST, updater};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
 #[test]
-#[ignore]
-fn tampered_manifest_rejected_by_embedded_vps_pubkey() {
-    // 取线上真实 manifest（有效 Ed25519 签名），篡改 version 字段模拟 VPS 被入侵
-    let real = reqwest::blocking::get("https://192.227.215.168:8447/manifest.json")
-        .unwrap()
-        .text()
-        .unwrap();
-    let info = updater::parse_manifest(&real).unwrap();
-    assert!(
-        updater::verify_manifest_signature(&info, updater::UPDATE_PUBLIC_KEY_HEX).is_ok(),
-        "真实 manifest 应通过验签"
-    );
+#[ignore = "读取 GitHub 已签名清单，在本机验证篡改会被拒绝"]
+fn tampered_manifest_rejected_by_embedded_pubkey() {
+    let info = updater::fetch_signed_manifest(GITHUB_UPDATE_MANIFEST, "")
+        .expect("GitHub 发布清单下载或验签失败");
+    let mut forged_version = info.clone();
+    forged_version.version = "99.99.99".into();
+    assert_tampering_rejected(&forged_version);
+    let mut forged_url = info;
+    forged_url.url = "https://example.invalid/changed.zip".into();
+    assert_tampering_rejected(&forged_url);
+}
 
-    // 1) 篡改编造更高版本号，但保留原签名 -> 必须失败
-    let forged = real.replace(&format!("\"{}\"", info.version), "\"99.99.99\"");
+fn assert_tampering_rejected(info: &updater::UpdateInfo) {
+    let body = serde_json::json!({
+        "version": info.version,
+        "url": info.url,
+        "sha256": info.sha256,
+        "notes": info.notes,
+        "sig": info.sig,
+        "sig_v2": info.sig_v2,
+    })
+    .to_string();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let body_clone = forged.clone();
     std::thread::spawn(move || {
         if let Ok((mut s, _)) = listener.accept() {
             let mut buf = [0u8; 2048];
             let _ = s.read(&mut buf);
             let r = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body_clone.len(),
-                body_clone
+                body.len(),
+                body
             );
             let _ = s.write_all(r.as_bytes());
         }
     });
-    let res = updater::check_update(&format!("http://{addr}/manifest.json"), "");
-    println!("tampered check_update result: {res:?}");
-    assert!(
-        res.is_err(),
-        "伪造版本的 manifest 必须被拒绝（Ed25519 验签失败）"
-    );
-    assert!(
-        res.unwrap_err().contains("签名"),
-        "错误信息应指出签名验证失败"
-    );
-
-    // 2) 把 URL 换成攻击者的 zip 地址（保留签名） -> 也必须失败
-    let forged_url = real.replace("javdb-desktop", "evil-malware");
-    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr2 = listener2.local_addr().unwrap();
-    std::thread::spawn(move || {
-        if let Ok((mut s, _)) = listener2.accept() {
-            let mut buf = [0u8; 2048];
-            let _ = s.read(&mut buf);
-            let r = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                forged_url.len(),
-                forged_url
-            );
-            let _ = s.write_all(r.as_bytes());
-        }
-    });
-    assert!(
-        updater::check_update(&format!("http://{addr2}/manifest.json"), "").is_err(),
-        "替换下载 URL 必须验签失败"
-    );
+    let err = updater::check_update(&format!("http://{addr}/manifest.json"), "").unwrap_err();
+    assert!(err.contains("签名"), "应因签名无效被拒绝，实际错误为 {err}");
 }
 
 #[test]

@@ -87,7 +87,7 @@ impl crate::ui::JavDbApp {
             )
             .clicked()
             {
-                self.open_settings_page();
+                self.open_settings_at(SettingsTarget::AppLogin);
             }
             if let Some(Ok(s)) = &self.app_jwt_status {
                 inline_badge(ui, s, p.green, ui_kit::rgba_alpha(p.green, 26));
@@ -666,9 +666,21 @@ impl crate::ui::JavDbApp {
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui_kit::icon_widget(ui, Icon::Info, 16.0, p.accent_text);
-                                ui.label(RichText::new("全站磁链搜索接口 /api/v1/search_magnet 需要 App JWT，请到「设置与登录」登录 App。").size(12.0).color(p.accent_text));
-                                if ui_kit::draw_action_button(ui, Some(Icon::Settings), "前往登录设置", ui_kit::BtnKind::Secondary, true).clicked() {
-                                    self.open_settings_page();
+                                ui.label(
+                                    RichText::new("全站磁链搜索需要先登录 App 账号。")
+                                        .size(12.0)
+                                        .color(p.accent_text),
+                                );
+                                if ui_kit::draw_action_button(
+                                    ui,
+                                    Some(Icon::Settings),
+                                    "前往登录设置",
+                                    ui_kit::BtnKind::Secondary,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.open_settings_at(SettingsTarget::AppLogin);
                                 }
                             });
                         });

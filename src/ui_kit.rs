@@ -634,6 +634,73 @@ pub fn icon_widget(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Respon
     resp
 }
 
+/// 顶栏按钮的整个方框都可点击，装饰性图标仍由 icon_widget 绘制。
+pub fn toolbar_button(ui: &mut Ui, icon: Icon, label: &str) -> Response {
+    let p = pal();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    let active = resp.hovered() || resp.has_focus();
+    if active {
+        let bg = if resp.is_pointer_button_down_on() {
+            p.card_active
+        } else {
+            p.bg_hover_soft
+        };
+        ui.painter().rect_filled(rect, Rounding::same(7), bg);
+    }
+    let fg = if icon == Icon::Power {
+        p.red
+    } else if active {
+        p.accent_text
+    } else {
+        p.text_dim
+    };
+    draw_icon(ui.painter(), rect.center(), 20.0, icon, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+}
+
+/// 仅在用户按住查看按钮时显示内容。长 JSON 不应把导入和保存按钮挤到很远的地方。
+pub fn cookie_editor(ui: &mut Ui, cookie: &mut String, rows: usize) {
+    let reveal = ui
+        .horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("可粘贴完整 Cookie 或导出的 JSON 数组")
+                    .size(12.0)
+                    .color(pal().text_dim),
+            );
+            draw_action_button(ui, None, "按住查看", BtnKind::Secondary, !cookie.is_empty())
+                .is_pointer_button_down_on()
+        })
+        .inner;
+    let height = ui.text_style_height(&egui::TextStyle::Monospace) * rows as f32 + 10.0;
+    egui::ScrollArea::vertical()
+        .id_salt("cookie_editor")
+        .max_height(height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(cookie)
+                    .password(!reveal)
+                    .desired_width((ui.available_width() - 16.0).max(100.0))
+                    .desired_rows(rows)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("_jdb_session=…"),
+            );
+        });
+}
+
+/// 在纵向容器内只占一行，避免把按钮居中到整个剩余页面中。
+pub fn right_action_row(ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), ui.spacing().interact_size.y),
+        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+        actions,
+    );
+}
+
 /// 无图标纯文字紧凑按钮（外观统一由 Visuals 控制）
 pub fn plain_button(ui: &mut Ui, text: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(text).size(12.5)))
@@ -666,7 +733,10 @@ pub fn draw_action_button(
             Sense::hover()
         },
     );
-    let hov = resp.hovered() && enabled;
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled && ui.is_enabled(), text)
+    });
+    let hov = (resp.hovered() || resp.has_focus()) && enabled;
     let mut visuals_bg = match kind {
         BtnKind::Primary => p.accent,
         BtnKind::Secondary => p.card_active,
@@ -693,9 +763,12 @@ pub fn draw_action_button(
             BtnKind::Primary => p.accent_hover,
             BtnKind::Secondary => p.card_hover,
             BtnKind::Ghost => p.bg_hover_soft,
-            BtnKind::Danger => rgba_alpha(p.red, 60),
-            BtnKind::Success => rgba_alpha(p.green, 60),
+            BtnKind::Danger => rgba_alpha(p.red, 34),
+            BtnKind::Success => rgba_alpha(p.green, 36),
         };
+        if matches!(kind, BtnKind::Danger | BtnKind::Success) {
+            stroke = Stroke::new(1.0_f32, fg);
+        }
         if matches!(kind, BtnKind::Ghost) {
             stroke = Stroke::new(1.0_f32, p.border_light);
             fg = p.text;
@@ -715,7 +788,19 @@ pub fn draw_action_button(
         painter.rect_stroke(rect, Rounding::same(7), stroke, egui::StrokeKind::Inside);
     }
     let total_w = galley.size().x + icon_space;
-    let start_x = rect.left() + (rect.width() - total_w) * 0.5;
+    if enabled && resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            Rounding::same(8),
+            Stroke::new(1.5_f32, p.accent_text),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let start_x = if text.is_empty() {
+        rect.center().x - 7.5
+    } else {
+        rect.left() + (rect.width() - total_w) * 0.5
+    };
     if let Some(ic) = icon {
         draw_icon(
             painter,
@@ -804,11 +889,16 @@ pub fn chip(ui: &mut Ui, text: &str, selected: bool) -> Response {
 
 pub fn chip_with(ui: &mut Ui, icon: Option<Icon>, text: &str, selected: bool) -> Response {
     let p = pal();
-    let fg = if selected { p.accent_text } else { p.text_dim };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), FontId::proportional(12.0), fg);
     let icon_w = if icon.is_some() { 13.0 + 5.0 } else { 0.0 };
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_string(),
+        FontId::proportional(12.0),
+        Color32::PLACEHOLDER,
+    );
+    let width = (ui.max_rect().width() - icon_w - 22.0).clamp(48.0, 260.0);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
     let w = galley.size().x + icon_w + 22.0;
     let h = 27.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
@@ -836,9 +926,11 @@ pub fn chip_with(ui: &mut Ui, icon: Option<Icon>, text: &str, selected: bool) ->
             fg_c,
         );
     }
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), FontId::proportional(12.0), fg_c);
+    let resp = if elided {
+        resp.on_hover_text(text)
+    } else {
+        resp
+    };
     ui.painter().galley(
         Pos2::new(
             rect.left() + 11.0 + icon_w,
@@ -1001,46 +1093,78 @@ pub fn empty_state(
     clicked
 }
 
-/// 骨架屏卡片网格占位（加载态）
-pub fn skeleton_grid(ui: &mut Ui, cols: usize) {
-    let p = pal();
-    let cols = cols.clamp(3, 6);
-    let gap = 14.0;
-    let avail = ui.available_width();
-    let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
-    let cover_h = card_w * 0.67;
-    let t = (ui.input(|i| i.time) as f32 * 2.4).sin() * 0.5 + 0.5;
-    let base = lerp_color(p.card, p.card_hover, t);
-    for r in 0..3 {
-        ui.horizontal(|ui| {
-            for _ in 0..cols {
-                Frame::new()
-                    .fill(p.card)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(Rounding::same(12))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(card_w - 20.0);
-                        let (rect, _) = ui
-                            .allocate_exact_size(Vec2::new(card_w - 20.0, cover_h), Sense::hover());
-                        ui.painter().rect_filled(rect, Rounding::same(8), base);
-                        ui.add_space(8.0);
-                        let (b1, _) = ui.allocate_exact_size(Vec2::new(90.0, 14.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(b1, Rounding::same(4), p.bg_hover_soft);
-                        let (b2, _) =
-                            ui.allocate_exact_size(Vec2::new(card_w - 50.0, 12.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(b2, Rounding::same(4), p.bg_hover_soft);
-                    });
-                ui.add_space(gap);
-            }
-        });
-        ui.add_space(gap);
-        let _ = r;
+/// 加载占位和实际影片列表使用相同的列数、间距与卡片尺寸。
+pub(crate) struct MovieGrid {
+    pub cols: usize,
+    pub gap: f32,
+    pub card_w: f32,
+    pub cover_h: f32,
+    pub card_h: f32,
+}
+
+impl MovieGrid {
+    pub fn capacity(width: f32) -> usize {
+        ((width / 175.0).floor() as usize).clamp(2, 8)
     }
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(90));
+
+    pub fn new(width: f32, preferred: usize, compact: bool) -> Self {
+        let cols = preferred.clamp(2, 8).min(Self::capacity(width));
+        let gap = if compact { 12.0 } else { 15.0 };
+        let card_w = ((width - gap * (cols as f32 - 1.0)) / cols as f32).max(140.0);
+        let cover_h = (card_w - 16.0) * if compact { 0.62 } else { 0.64 };
+        let info_h = if compact { 92.0 } else { 104.0 };
+        Self {
+            cols,
+            gap,
+            card_w,
+            cover_h,
+            card_h: 8.0 + cover_h + info_h,
+        }
+    }
+
+    pub fn skeleton(&self, ui: &mut Ui) {
+        let p = pal();
+        let t = (ui.input(|i| i.time) as f32 * 2.4).sin() * 0.5 + 0.5;
+        let base = lerp_color(p.card, p.card_hover, t);
+        let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let painter = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+        let rows = ((area.height() / (self.card_h + self.gap)).ceil() as usize).min(16);
+        for r in 0..rows {
+            for c in 0..self.cols {
+                let pos = area.min
+                    + Vec2::new(
+                        c as f32 * (self.card_w + self.gap),
+                        r as f32 * (self.card_h + self.gap),
+                    );
+                let rect = Rect::from_min_size(pos, Vec2::new(self.card_w, self.card_h));
+                painter.rect_filled(rect, Rounding::same(12), p.card);
+                painter.rect_stroke(
+                    rect,
+                    Rounding::same(12),
+                    Stroke::new(1.0_f32, p.border),
+                    egui::StrokeKind::Inside,
+                );
+                let cover = Rect::from_min_size(
+                    pos + Vec2::splat(8.0),
+                    Vec2::new(self.card_w - 16.0, self.cover_h),
+                );
+                painter.rect_filled(cover, Rounding::same(8), base);
+                for (dy, scale) in [(12.0, 0.48), (37.0, 0.91), (57.0, 0.65)] {
+                    let bar = Rect::from_min_size(
+                        cover.left_bottom() + Vec2::new(2.0, dy),
+                        Vec2::new(cover.width() * scale, 12.0),
+                    );
+                    painter.rect_filled(bar, Rounding::same(4), p.bg_hover_soft);
+                }
+            }
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(90));
+    }
+}
+
+pub fn skeleton_grid(ui: &mut Ui, cols: usize) {
+    MovieGrid::new(ui.available_width(), cols, false).skeleton(ui);
 }
 
 /// 在矩形内垂直绘制渐变色带（用于 Hero 遮罩）
@@ -1084,13 +1208,22 @@ pub fn paint_cover_crop(
         (1.0, ratio / box_ratio)
     };
     let uv = Rect::from_min_size(Pos2::new(0.5 - uw * 0.5, 0.5 - uh * 0.5), Vec2::new(uw, uh));
-    ui.put(
-        rect,
-        egui::Image::new(tex)
-            .uv(uv)
-            .corner_radius(rounding)
-            .fit_to_exact_size(rect.size()),
-    );
+    // UV 已经按目标比例裁切，直接画到预留区域，避免再次按原图比例缩放并推进布局。
+    egui::Image::new(tex)
+        .uv(uv)
+        .corner_radius(rounding)
+        .paint_at(ui, rect);
+}
+
+/// 完整显示截图和竖版封面，不将低分辨率的备用图放大到超过其实际像素。
+pub fn paint_image_fit(ui: &Ui, rect: Rect, tex: &egui::TextureHandle, rounding: u8) {
+    let size = tex.size_vec2();
+    let scale = (rect.width() / size.x)
+        .min(rect.height() / size.y)
+        .min(1.0 / ui.ctx().pixels_per_point());
+    egui::Image::new(tex)
+        .corner_radius(rounding)
+        .paint_at(ui, Rect::from_center_size(rect.center(), size * scale));
 }
 
 /// 表单行：左侧固定宽度标签 + 右侧内容

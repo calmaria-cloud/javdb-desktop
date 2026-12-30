@@ -1,6 +1,6 @@
 use crate::autodl;
 use crate::client::{
-    spawn_worker, AppJwtQuery, AppJwtResult, AppPublicQuery, AppPublicResult,
+    spawn_ui_worker, AppJwtQuery, AppJwtResult, AppPublicQuery, AppPublicResult,
     AutoDownloadRequestItem, PageTarget, WorkerCmd, WorkerEvent,
 };
 use crate::config::{
@@ -108,7 +108,7 @@ fn extract_code_or_keyword(text: &str) -> Option<String> {
     None
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum View {
     Browse,
     Detail,
@@ -131,6 +131,14 @@ enum View {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTarget {
+    Cookie,
+    AppLogin,
+    Network,
+    Downloader,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AppHubTab {
     Advanced,
     Lucky,
@@ -149,10 +157,50 @@ enum InfoHubTab {
     Plans,
 }
 
+const MAX_TABS: usize = 12;
+
 #[derive(Clone)]
 struct BrowseTab {
     title: String,
     target: PageTarget,
+    history: Vec<PageTarget>,
+}
+
+impl BrowseTab {
+    fn home() -> Self {
+        Self {
+            title: "首页".into(),
+            target: PageTarget::Home { page: 1 },
+            history: Vec::new(),
+        }
+    }
+
+    fn label(&self) -> &str {
+        match &self.target {
+            PageTarget::Search { query, .. } => query,
+            PageTarget::Home { .. } => "首页",
+            _ => &self.title,
+        }
+    }
+
+    // 搜索词过长时保留末尾的编号，便于区分同一系列的多个标签。
+    fn number_suffix(&self) -> Option<&str> {
+        let PageTarget::Search { query, .. } = &self.target else {
+            return None;
+        };
+        let prefix = query.trim_end_matches(|c: char| c.is_ascii_digit());
+        let suffix = &query[prefix.len()..];
+        (!suffix.is_empty()).then_some(suffix)
+    }
+
+    fn remember(&mut self, next: &PageTarget) {
+        if self.target != *next {
+            self.history.push(self.target.clone());
+            if self.history.len() > 60 {
+                self.history.remove(0);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,7 +334,9 @@ pub struct JavDbApp {
     library: LibraryData,
 
     view: View,
-    nav_stack: Vec<PageTarget>,
+    detail_origin: View,
+    settings_origin: View,
+    detail_trail: Vec<(String, DetailTab)>,
     current_target: PageTarget,
     list_request_id: u64,
     detail_request_id: u64,
@@ -315,6 +365,7 @@ pub struct JavDbApp {
     magnet_sort: MagnetSort,
     magnet_selected: HashSet<String>,
     preview_modal: Option<usize>,
+    preview_actual_size: bool,
     lightbox_url: Option<String>,
     detail_tab: DetailTab,
     reviews: Vec<ReviewItem>,
@@ -387,6 +438,8 @@ pub struct JavDbApp {
     session_checking: bool,
     toasts: Vec<(String, Instant)>,
     tunnel_status_msg: String,
+    tunnel_online: bool,
+    tunnel_check: Option<(u16, Instant, Receiver<bool>)>,
     network_test_result: Option<String>,
     network_testing: bool,
     cookie_file_path: String,
@@ -552,6 +605,7 @@ pub struct JavDbApp {
     // ---- v0.5.0 ----
     profiles: crate::profiles::ProfileStore,
     profile_label_input: String,
+    profile_delete_confirm: Option<String>,
     show_profile_modal: bool,
     tag_catalog: Vec<(String, String, u32)>,
     selected_tags: HashSet<String>,
@@ -591,6 +645,7 @@ pub struct JavDbApp {
     nav_collapsed: bool,
     nav_groups_open: [bool; 5],
     settings_section: usize,
+    settings_target: Option<SettingsTarget>,
     #[allow(dead_code)]
     browse_scroll_top: bool,
     palette_sel: usize,
@@ -601,19 +656,14 @@ pub struct JavDbApp {
 
 impl JavDbApp {
     pub fn new(ctx: &Context, initial_open: Option<String>) -> Self {
-        let mut cfg = load_config();
-        if cfg.update.update_manifest_url.trim().is_empty()
-            && !cfg.update_default_manifest.trim().is_empty()
-        {
-            cfg.update.update_manifest_url = cfg.update_default_manifest.clone();
-        }
+        let cfg = load_config();
         // 退出登录后不得在下一次启动时重新导入 Downloads 中的旧凭据。
         let mut images = ImageCache::new(cfg.effective_image_dir());
         images.tunnel_cfg = cfg.tunnel.clone();
         images.manual_proxy = cfg.proxy.clone();
         images.set_watermark_free(cfg.watermark_free_images);
         let columns = cfg.columns.clamp(3, 8);
-        let (cmd_tx, ev_rx) = spawn_worker(cfg.timeout_secs);
+        let (cmd_tx, ev_rx) = spawn_ui_worker(cfg.timeout_secs, ctx);
         let cookie_draft_init = cfg.cookie_plain();
         let webdav_pwd_init = cfg.webdav.password();
         let offline_115_cookie_draft_init = cfg.offline_115_cookie();
@@ -641,10 +691,7 @@ impl JavDbApp {
         let cfg_onboarding_done_init = cfg.onboarding_done;
         let cfg_scale = cfg.appearance.font_scale;
         let tray_initial_auto_poll = cfg.subs.auto_poll;
-        let initial_tab = BrowseTab {
-            title: "首页".to_string(),
-            target: PageTarget::Home { page: 1 },
-        };
+        let initial_tab = BrowseTab::home();
 
         let mut app = Self {
             ctx: ctx.clone(),
@@ -657,7 +704,9 @@ impl JavDbApp {
             images,
             library: LibraryData::load(),
             view: View::Browse,
-            nav_stack: Vec::new(),
+            detail_origin: View::Browse,
+            settings_origin: View::Browse,
+            detail_trail: Vec::new(),
             current_target: PageTarget::Home { page: 1 },
             list_request_id: 1,
             detail_request_id: 1,
@@ -685,6 +734,7 @@ impl JavDbApp {
             magnet_sort: MagnetSort::Default,
             magnet_selected: HashSet::new(),
             preview_modal: None,
+            preview_actual_size: false,
             lightbox_url: None,
             detail_tab: DetailTab::Magnets,
             reviews: Vec::new(),
@@ -755,6 +805,8 @@ impl JavDbApp {
             session_status: None,
             session_checking: false,
             toasts: Vec::new(),
+            tunnel_online: false,
+            tunnel_check: None,
             tunnel_status_msg: if tunnel_enabled_init {
                 "SSH 隧道正在启动…".to_string()
             } else {
@@ -911,6 +963,7 @@ impl JavDbApp {
             detail_local_paths_cache: None,
             profiles: crate::profiles::ProfileStore::load(),
             profile_label_input: String::new(),
+            profile_delete_confirm: None,
             show_profile_modal: false,
             tag_catalog: Vec::new(),
             selected_tags: HashSet::new(),
@@ -948,6 +1001,7 @@ impl JavDbApp {
             nav_collapsed: false,
             nav_groups_open: [true, true, true, true, true],
             settings_section: 0,
+            settings_target: None,
             browse_scroll_top: false,
             palette_sel: 0,
             onboarding_step: 0,
@@ -993,7 +1047,7 @@ impl JavDbApp {
 
         if std::env::args().any(|a| a == "--demo-detail") {
             app.load_demo_fixture();
-            if let Some(first) = app.list_items.get(0).cloned() {
+            if let Some(first) = app.list_items.first().cloned() {
                 app.open_demo_detail(&first);
             }
         } else if std::env::args().any(|a| a == "--demo") {
@@ -1150,27 +1204,7 @@ impl JavDbApp {
                 },
             );
         }
-        if let Some(thumb_urls) = Some(d.sample_thumbs.clone()) {
-            for (i, url) in thumb_urls.iter().enumerate() {
-                let tex = make_demo_cover(
-                    &self.ctx,
-                    &format!("#{}", i + 1),
-                    &format!("thumb{i}{}", d.id),
-                    640,
-                    360,
-                );
-                self.images.entries.insert(
-                    url.clone(),
-                    ImgState::Ready {
-                        tex,
-                        w: 640,
-                        h: 360,
-                    },
-                );
-            }
-        }
         self.detail_official = Some(d.clone());
-        let mut d = d;
         self.meta_overrides.apply_to_detail(&mut d);
         self.detail = Some(d.clone());
         self.detail_from_cache = true;
@@ -1243,14 +1277,35 @@ impl JavDbApp {
         self.toast(tip.to_string());
     }
 
+    fn invalidate_browse_results(&mut self) {
+        self.active_list_request = 0;
+        self.list_loading = false;
+        self.list_error = None;
+        self.list_items.clear();
+        self.entities.clear();
+        self.current_url.clear();
+        self.prev_href = None;
+        self.next_href = None;
+        self.heading = Self::target_title(&self.current_target);
+        self.page = self.current_target.page_num();
+    }
+
     fn fetch_list(&mut self, target: PageTarget, force: bool) {
+        self.offline_demo = false;
         self.list_request_id += 1;
         self.active_list_request = self.list_request_id;
+        if self.current_target != target {
+            self.list_items.clear();
+            self.heading = Self::target_title(&target);
+            self.page = target.page_num();
+            self.prev_href = None;
+            self.next_href = None;
+        }
         self.list_loading = true;
         self.list_error = None;
         self.entities.clear();
         self.current_target = target.clone();
-        self.current_url = target.to_url(&self.cfg.base_url.trim_end_matches('/'));
+        self.current_url = target.to_url(&self.cfg.base_url);
         if self.search_use_app && self.cfg.app_auth.has_jwt() {
             if let PageTarget::Search {
                 query, kind, page, ..
@@ -1284,13 +1339,20 @@ impl JavDbApp {
 
     fn navigate(&mut self, target: PageTarget, push_history: bool) {
         if push_history {
-            self.nav_stack.push(self.current_target.clone());
-            if self.nav_stack.len() > 60 {
-                self.nav_stack.remove(0);
-            }
+            self.tabs[self.active_tab].remember(&target);
+        }
+        if let PageTarget::Search {
+            query, kind, sort, ..
+        } = &target
+        {
+            self.search_input.clone_from(query);
+            self.search_kind.clone_from(kind);
+            self.search_sort_by.clone_from(sort);
+        } else if matches!(self.current_target, PageTarget::Search { .. }) {
+            self.search_input.clear();
         }
         self.view = View::Browse;
-        self.lightbox_url = None;
+        self.close_preview();
         // 更新当前标签的目标；若开启了新标签（新搜索/新入口）复用活动标签即可
         self.sync_active_tab_target(&target);
         self.fetch_list(target, false);
@@ -1301,6 +1363,7 @@ impl JavDbApp {
             self.tabs.push(BrowseTab {
                 title: Self::target_title(target),
                 target: target.clone(),
+                history: Vec::new(),
             });
             self.active_tab = 0;
             return;
@@ -1313,48 +1376,43 @@ impl JavDbApp {
     fn target_title(target: &PageTarget) -> String {
         match target {
             PageTarget::Home { .. } => "首页".to_string(),
-            PageTarget::Search { query, .. } => {
-                format!("搜:{}", query.chars().take(10).collect::<String>())
-            }
-            PageTarget::Url { title, .. } => title.chars().take(12).collect(),
+            PageTarget::Search { query, .. } => format!("搜索：{query}"),
+            PageTarget::Url { title, .. } => title.clone(),
         }
     }
 
     fn switch_to_tab(&mut self, idx: usize) {
-        if idx >= self.tabs.len() || idx == self.active_tab {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if idx == self.active_tab {
+            self.view = View::Browse;
+            self.close_preview();
             return;
         }
         self.active_tab = idx;
-        let target = self.tabs[idx].target.clone();
-        self.view = View::Browse;
-        self.fetch_list(target, false);
+        self.navigate(self.tabs[idx].target.clone(), false);
     }
 
-    fn new_tab_with(&mut self, target: PageTarget, title: String) {
-        self.tabs.push(BrowseTab {
-            title,
-            target: target.clone(),
-        });
+    fn new_tab_with(&mut self, target: PageTarget) {
+        self.tabs.push(BrowseTab::home());
         self.active_tab = self.tabs.len() - 1;
         self.navigate(target, false);
     }
 
     fn close_tab(&mut self, idx: usize) {
-        if idx >= self.tabs.len() {
+        if idx >= self.tabs.len() || self.tabs.len() == 1 {
             return;
         }
         self.tabs.remove(idx);
-        if self.tabs.is_empty() {
-            self.tabs.push(BrowseTab {
-                title: "首页".into(),
-                target: PageTarget::Home { page: 1 },
-            });
+        if idx != self.active_tab {
+            if idx < self.active_tab {
+                self.active_tab -= 1;
+            }
+            return;
         }
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
-        }
-        let target = self.tabs[self.active_tab].target.clone();
-        self.fetch_list(target, false);
+        self.active_tab = idx.min(self.tabs.len() - 1);
+        self.navigate(self.tabs[self.active_tab].target.clone(), false);
     }
 
     fn detail_url_allowed(&self, url: &str) -> bool {
@@ -1374,11 +1432,29 @@ impl JavDbApp {
                 .clone()
                 .or_else(|| self.list_items.iter().find(|m| m.path == url).cloned())
             {
+                if self.view != View::Detail {
+                    self.detail_origin = self.view;
+                    self.detail_trail.clear();
+                }
+                self.close_preview();
                 self.open_demo_detail(&m);
                 return;
             }
         }
-        self.nav_stack.push(self.current_target.clone());
+        if self.view != View::Detail {
+            self.detail_origin = self.view;
+            self.detail_trail.clear();
+        } else if !self.pending_detail_url.is_empty() && url != self.pending_detail_url {
+            self.detail_trail
+                .push((self.pending_detail_url.clone(), self.detail_tab));
+            if self.detail_trail.len() > 30 {
+                self.detail_trail.remove(0);
+            }
+        }
+        self.load_detail(url, movie);
+    }
+
+    fn load_detail(&mut self, url: String, movie: Option<MovieSummary>) {
         if let Some(m) = movie {
             self.library.record_history(m);
         }
@@ -1388,7 +1464,7 @@ impl JavDbApp {
         self.detail_official = None;
         self.detail_loading = true;
         self.detail_error = None;
-        self.lightbox_url = None;
+        self.close_preview();
         self.reset_reviews_state();
         self.related_lists.clear();
         let mid = url
@@ -1444,12 +1520,11 @@ impl JavDbApp {
             page: 1,
             sort: self.search_sort_by.clone(),
         };
-        let title = format!("搜:{}", target.query_label());
-        let use_new_tab = self.tabs.len() < 12
+        let use_new_tab = self.tabs.len() < MAX_TABS
             && (self.view != View::Browse
                 || !matches!(self.current_target, PageTarget::Home { .. }));
         if use_new_tab {
-            self.new_tab_with(target, title);
+            self.new_tab_with(target);
         } else {
             self.navigate(target, true);
         }
@@ -1622,11 +1697,9 @@ impl JavDbApp {
                     Err(e) => self.toast(format!("同步失败：{e}")),
                 },
                 WorkerEvent::TunnelStatus { running, detail } => {
-                    if running {
-                        self.tunnel_status_msg = detail;
-                    } else {
-                        self.tunnel_status_msg = detail;
-                    }
+                    self.tunnel_status_msg = detail;
+                    self.tunnel_online = running && self.cfg.tunnel.enabled;
+                    self.tunnel_check = None;
                 }
                 WorkerEvent::NetworkTested { result } => {
                     self.network_testing = false;
@@ -2206,7 +2279,8 @@ impl JavDbApp {
                             self.app_jwt_error = Some(e.clone());
                             if e.contains("JWTVerificationError") {
                                 self.app_jwt_status = Some(Err(
-                                    "App JWT 已失效，请在「设置与登录」重新登录 App".into(),
+                                    "App JWT 已失效，请在「设置中心 → 账号与凭证」重新登录 App"
+                                        .into(),
                                 ));
                             }
                         }
@@ -2269,7 +2343,7 @@ impl JavDbApp {
                     match result {
                         Ok(Some(info)) => {
                             self.update_check_msg = Some(if info.notes.is_empty() {
-                                format!("发现新版本 {}，安装包签名已验证", info.version)
+                                format!("发现新版本 {}，更新清单签名已验证", info.version)
                             } else {
                                 format!(
                                     "发现新版本 {}：{}",
@@ -2299,7 +2373,7 @@ impl JavDbApp {
                         Err(e) => self.toast(format!("更新包下载失败：{e}")),
                     }
                 }
-                WorkerEvent::ImageLoaded { .. } => {}
+                WorkerEvent::ImageLoaded { .. } | WorkerEvent::ImageReady { .. } => {}
                 WorkerEvent::SearchImageDone { request_id, result } => {
                     if !self.requests.image.matches(request_id) {
                         continue;
@@ -2313,7 +2387,9 @@ impl JavDbApp {
                                 self.image_search_error =
                                     Some("没有找到相似影片（可换一张清晰的封面图试试）".into());
                             }
-                            self.show_image_search = true;
+                            if !self.show_image_search {
+                                self.toast("以图搜片已完成，可从顶栏查看结果");
+                            }
                         }
                         Err(e) => {
                             self.image_search_error = Some(e.clone());
@@ -2678,7 +2754,7 @@ impl JavDbApp {
     fn request_app_jwt(&mut self, q: AppJwtQuery, title: String) {
         if !self.cfg.app_auth.has_jwt() {
             self.app_jwt_error =
-                Some("尚未登录 App JWT，请到「设置与登录 → App JWT 登录」完成登录".into());
+                Some("尚未登录 App JWT，请到「设置中心 → 账号与凭证」完成登录".into());
             self.app_jwt_status = Some(Err("尚未登录 App JWT".into()));
             return;
         }
@@ -2719,7 +2795,7 @@ impl JavDbApp {
         self.view = View::AppHub;
         if !self.cfg.app_auth.has_jwt() {
             self.app_jwt_error = Some(
-                "此页需要 App JWT：请到「设置与登录 → App JWT 登录」输入账号密码和图形验证码登录。"
+                "此页需要 App JWT：请到「设置中心 → 账号与凭证」输入账号密码和图形验证码登录。"
                     .into(),
             );
             return;
@@ -2838,8 +2914,23 @@ impl JavDbApp {
     }
 
     fn open_settings_page(&mut self) {
-        self.view = View::Settings;
-        self.reset_settings_drafts();
+        if self.view != View::Settings {
+            self.settings_origin = self.view;
+            self.view = View::Settings;
+            self.reset_settings_drafts();
+        }
+        self.close_preview();
+    }
+
+    fn open_settings_at(&mut self, target: SettingsTarget) {
+        self.open_settings_page();
+        self.settings_section = match target {
+            SettingsTarget::Cookie | SettingsTarget::AppLogin => 0,
+            SettingsTarget::Network => 1,
+            SettingsTarget::Downloader => 2,
+        };
+        self.settings_target = Some(target);
+        self.settings_scroll_end = false;
     }
 
     fn handle_tray_events(&mut self, ctx: &Context) {
@@ -3596,9 +3687,7 @@ impl JavDbApp {
         self.handle_tray_events(ctx);
         self.images.tunnel_cfg = self.cfg.tunnel.clone();
         self.images.manual_proxy = self.cfg.proxy.clone();
-        if self.cfg.tunnel.enabled {
-            ctx.request_repaint_after(Duration::from_millis(1500));
-        }
+        self.poll_tunnel_status(ctx);
         self.poll_timers(ctx);
         self.poll_v11_async(ctx);
         // 剪贴板每 2 秒轮询一次（避免每帧访问系统剪贴板）
@@ -3654,6 +3743,7 @@ impl JavDbApp {
         }
 
         self.run_actions(actions);
+        self.images.trim_if_due();
     }
 
     fn last_clipboard_poll_tick(&mut self) {
@@ -3676,16 +3766,15 @@ impl JavDbApp {
         if self.view != View::Browse && self.tabs.len() <= 1 {
             return;
         }
-        if self.tabs.len() <= 1 && self.view == View::Browse {
-            // 仅单标签时仍显示轻量标签栏，增强浏览器感
-        }
         let p = c_pal();
         // 同步当前标签标题
         if self.view == View::Browse
             && self.active_tab < self.tabs.len()
+            && !self.list_loading
+            && self.list_error.is_none()
             && !self.heading.is_empty()
         {
-            self.tabs[self.active_tab].title = truncate_chars(&self.heading, 12);
+            self.tabs[self.active_tab].title.clone_from(&self.heading);
         }
         egui::TopBottomPanel::top("tab_strip")
             .exact_height(36.0)
@@ -3699,21 +3788,46 @@ impl JavDbApp {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let mut switch = None;
                     let mut close = None;
-                    let mut new_tab = false;
-                    for i in 0..self.tabs.len() {
+                    let reserve = if self.tabs.len() < MAX_TABS {
+                        36.0
+                    } else {
+                        0.0
+                    };
+                    let max_width = ((ui.available_width() - reserve) / self.tabs.len() as f32
+                        - 4.0)
+                        .clamp(50.0, 190.0);
+                    let text_width = max_width - if self.tabs.len() > 1 { 31.0 } else { 16.0 };
+                    for (i, tab) in self.tabs.iter().enumerate() {
                         let sel = self.active_tab == i && self.view == View::Browse;
-                        let title = truncate_chars(&self.tabs[i].title, 14);
-                        let g = ui.painter().layout_no_wrap(
-                            title,
-                            egui::FontId::proportional(12.0),
-                            if sel { p.accent_text } else { p.text_dim },
-                        );
-                        let tw = (g.size().x + 46.0).clamp(90.0, 190.0);
+                        let color = if sel { p.accent_text } else { p.text_dim };
+                        let layout = |label: &str| {
+                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                label.to_owned(),
+                                egui::FontId::proportional(12.0),
+                                color,
+                            );
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+                            ui.painter().layout_job(job)
+                        };
+                        let mut g = layout(tab.label());
+                        if g.elided {
+                            if let Some(digits) = tab.number_suffix() {
+                                let keep = (text_width / 7.0).floor() as usize;
+                                g = layout(&digits[digits.len().saturating_sub(keep)..]);
+                            }
+                        }
+                        let tw = (g.size().x + 46.0).max(90.0).min(max_width);
                         let (rect, r) = ui.allocate_exact_size(Vec2::new(tw, 29.0), Sense::click());
                         ui.painter().rect_filled(
                             rect,
                             Rounding::same(7),
-                            if sel { p.bg_window } else { p.card },
+                            if sel {
+                                p.bg_window
+                            } else if r.hovered() {
+                                p.card_hover
+                            } else {
+                                p.card
+                            },
                         );
                         if sel {
                             ui.painter().rect_filled(
@@ -3728,19 +3842,28 @@ impl JavDbApp {
                         ui.painter().rect_stroke(
                             rect,
                             Rounding::same(7),
-                            Stroke::new(1.0_f32, if sel { p.border_light } else { p.border }),
+                            Stroke::new(
+                                1.0_f32,
+                                if r.has_focus() {
+                                    p.accent
+                                } else if sel {
+                                    p.border_light
+                                } else {
+                                    p.border
+                                },
+                            ),
                             egui::StrokeKind::Inside,
                         );
                         ui.painter().galley(
-                            egui::pos2(rect.left() + 10.0, rect.center().y - g.size().y * 0.5),
+                            egui::pos2(rect.left() + 7.0, rect.center().y - g.size().y * 0.5),
                             g,
-                            if sel { p.accent_text } else { p.text_dim },
+                            color,
                         );
                         // 关闭按钮
                         if self.tabs.len() > 1 {
                             let xr = egui::Rect::from_center_size(
-                                egui::pos2(rect.right() - 14.0, rect.center().y),
-                                Vec2::splat(18.0),
+                                egui::pos2(rect.right() - 13.0, rect.center().y),
+                                Vec2::splat(20.0),
                             );
                             let xr_resp =
                                 ui.interact(xr, Id::new(("tab_close", i)), Sense::click());
@@ -3749,40 +3872,75 @@ impl JavDbApp {
                                 xr.center(),
                                 11.0,
                                 Icon::X,
-                                if xr_resp.hovered() {
+                                if xr_resp.hovered() || xr_resp.has_focus() {
                                     p.text
                                 } else {
                                     p.text_faint
                                 },
                             );
-                            if xr_resp.clicked() {
+                            if xr_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("关闭标签页")
+                                .clicked()
+                            {
                                 close = Some(i);
                             }
                         }
-                        if r.clicked() {
+                        if r.middle_clicked() {
+                            close = Some(i);
+                        } else if r
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(&tab.title)
+                            .clicked()
+                        {
                             switch = Some(i);
                         }
                     }
-                    if ui_kit::draw_action_button(
-                        ui,
-                        Some(Icon::Plus),
-                        "",
-                        ui_kit::BtnKind::Ghost,
-                        true,
-                    )
-                    .on_hover_text("以首页新建浏览标签页")
-                    .clicked()
-                    {
-                        new_tab = true;
-                    }
+                    let new_tab = self.tabs.len() < MAX_TABS
+                        && ui_kit::toolbar_button(ui, Icon::Plus, "新建首页标签页").clicked();
                     if let Some(c) = close {
                         self.close_tab(c);
                     } else if let Some(s) = switch {
                         self.switch_to_tab(s);
                     } else if new_tab {
-                        self.new_tab_with(PageTarget::Home { page: 1 }, "首页".to_string());
+                        self.new_tab_with(PageTarget::Home { page: 1 });
                     }
                 });
+            });
+    }
+
+    // 侧栏、底栏和设置页共用一次探测。端口关闭时 connect_timeout 也不能阻塞绘制。
+    fn poll_tunnel_status(&mut self, ctx: &Context) {
+        if !self.cfg.tunnel.enabled || self.offline_demo {
+            self.tunnel_online = false;
+            self.tunnel_check = None;
+            return;
+        }
+        let port = self.cfg.tunnel.local_port;
+        let interval = Duration::from_millis(1500);
+        if let Some((checked, started, result)) = &self.tunnel_check {
+            if *checked == port {
+                if let Ok(online) = result.try_recv() {
+                    self.tunnel_online = online;
+                }
+                if let Some(delay) = interval.checked_sub(started.elapsed()) {
+                    ctx.request_repaint_after(delay);
+                    return;
+                }
+            } else {
+                self.tunnel_online = false;
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tunnel_check = Some((port, Instant::now(), rx));
+        ctx.request_repaint_after(interval);
+        let repaint = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("tunnel-status".into())
+            .spawn(move || {
+                if tx.send(crate::tunnel::is_port_open(port)).is_ok() {
+                    repaint.request_repaint();
+                }
             });
     }
 
@@ -3864,6 +4022,12 @@ impl JavDbApp {
         ctx.request_repaint_after(Duration::from_millis(1200));
     }
 
+    fn close_preview(&mut self) {
+        self.preview_modal = None;
+        self.lightbox_url = None;
+        self.preview_actual_size = false;
+    }
+
     fn handle_shortcuts(&mut self, ctx: &Context) {
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
             self.show_palette = !self.show_palette;
@@ -3874,19 +4038,62 @@ impl JavDbApp {
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::B)) {
             self.nav_collapsed = !self.nav_collapsed;
         }
+        // 下拉框先接收 Esc，避免关闭一层弹窗的同时离开当前影片。
+        if ctx.memory(|m| m.any_popup_open()) {
+            return;
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.show_palette {
                 self.show_palette = false;
+            } else if self.show_restore_confirm.is_some() {
+                self.show_restore_confirm = None;
+            } else if self.pending_delete.is_some() {
+                self.pending_delete = None;
+            } else if self.pending_remove.is_some() {
+                self.pending_remove = None;
             } else if self.show_submit_magnet {
                 self.show_submit_magnet = false;
-            } else if self.lightbox_url.is_some() {
-                self.lightbox_url = None;
+            } else if self.show_profile_modal {
+                if self.profile_delete_confirm.take().is_none() {
+                    self.show_profile_modal = false;
+                }
+            } else if self.show_image_search {
+                self.show_image_search = false;
+            } else if self.show_card_modal.is_some() {
+                self.show_card_modal = None;
+            } else if self.show_offline_push_modal {
+                self.show_offline_push_modal = false;
+            } else if self.show_play_sources_modal {
+                self.show_play_sources_modal = false;
+            } else if self.show_list_modal {
+                self.show_list_modal = false;
+            } else if self.show_annual_modal {
+                self.show_annual_modal = false;
+            } else if self.preview_modal.is_some() || self.lightbox_url.is_some() {
+                self.close_preview();
             } else if self.show_inspect_modal {
                 self.show_inspect_modal = false;
             } else if self.show_meta_edit_modal {
                 self.show_meta_edit_modal = false;
-            } else if self.view == View::Detail {
+            } else if ctx.wants_keyboard_input() {
+                // TextEdit 自己处理取消输入。
+            } else if self.can_go_back() {
                 self.go_back();
+            }
+            return;
+        }
+        if !self.show_palette
+            && !self.show_image_search
+            && !self.show_profile_modal
+            && !ctx.wants_keyboard_input()
+        {
+            if let (Some(idx), Some(d)) = (self.preview_modal, &self.detail) {
+                let prev = ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft));
+                let next = ctx.input(|i| i.key_pressed(egui::Key::ArrowRight));
+                if (prev && idx > 0) || (next && idx + 1 < d.samples.len()) {
+                    self.preview_modal = Some(if prev && idx > 0 { idx - 1 } else { idx + 1 });
+                    self.preview_actual_size = false;
+                }
             }
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
@@ -3894,12 +4101,28 @@ impl JavDbApp {
         }
     }
 
+    fn can_go_back(&self) -> bool {
+        self.view != View::Browse || !self.tabs[self.active_tab].history.is_empty()
+    }
+
     fn go_back(&mut self) {
-        if let Some(prev) = self.nav_stack.pop() {
-            self.view = View::Browse;
-            self.fetch_list(prev, false);
-        } else {
-            self.view = View::Browse;
+        self.close_preview();
+        match self.view {
+            View::Detail => {
+                if let Some((url, tab)) = self.detail_trail.pop() {
+                    self.detail_tab = tab;
+                    self.load_detail(url, None);
+                    return;
+                }
+                self.view = self.detail_origin;
+            }
+            View::Settings => self.view = self.settings_origin,
+            View::Browse => {
+                if let Some(target) = self.tabs[self.active_tab].history.pop() {
+                    self.navigate(target, false);
+                }
+            }
+            _ => self.view = View::Browse,
         }
     }
 
@@ -3916,7 +4139,7 @@ impl JavDbApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     // 返回按钮
-                    let can_back = !self.nav_stack.is_empty() || self.view == View::Detail;
+                    let can_back = self.can_go_back();
                     let back_r = ui_kit::draw_action_button(
                         ui,
                         Some(Icon::ArrowLeft),
@@ -4014,17 +4237,20 @@ impl JavDbApp {
                             ui.add_space(2.0);
                             let submit_w = 64.0;
                             let input_w = (ui.available_width() - submit_w - 24.0).max(100.0);
+                            let hint = if input_w >= 235.0 {
+                                "搜索番号 / 标题 / 演员，或粘贴详情链接…"
+                            } else if input_w >= 145.0 {
+                                "番号、标题、演员或链接"
+                            } else {
+                                "搜索或粘贴链接"
+                            };
                             let resp = ui.add(
                                 TextEdit::singleline(&mut self.search_input)
                                     .id(Id::new("top_search_input"))
                                     .frame(false)
                                     .desired_width(input_w)
                                     .font(egui::TextStyle::Body)
-                                    .hint_text(
-                                        RichText::new("搜索番号 / 标题 / 演员，或粘贴详情链接…")
-                                            .size(12.5)
-                                            .color(p.text_faint),
-                                    ),
+                                    .hint_text(RichText::new(hint).size(12.5).color(p.text_faint)),
                             );
                             if self.focus_search {
                                 resp.request_focus();
@@ -4032,6 +4258,9 @@ impl JavDbApp {
                             }
                             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 actions.push(UiAction::SearchSubmit);
+                            }
+                            if !resp.has_focus() && !self.search_input.is_empty() {
+                                resp.on_hover_text(&self.search_input);
                             }
                             // 把搜索按钮贴到胶囊最右端
                             let btn_size = Vec2::new(58.0, 28.0);
@@ -4078,29 +4307,19 @@ impl JavDbApp {
 
                     // 右侧工具与登录态胶囊
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.list_loading || self.detail_loading || self.session_checking {
-                            ui.spinner();
-                            ui.add_space(4.0);
-                        }
-                        // 登录态胶囊
+                        // 登录状态和加载提示变化时，工具按钮保持在同一位置。
                         let (label, col) = match &self.session_status {
-                            Some(Ok(s)) => {
-                                let short = if s.chars().count() > 16 {
-                                    "已登录 Cookie"
-                                } else {
-                                    s.as_str()
-                                };
-                                (short.to_string(), p.green)
-                            }
-                            Some(Err(_)) => ("Cookie 异常".to_string(), p.red),
-                            None => ("验证登录态".to_string(), p.text_dim),
+                            Some(Ok(_)) => ("已登录", p.green),
+                            Some(Err(_)) => ("登录异常", p.red),
+                            None => ("验证登录态", p.text_dim),
                         };
                         let g = ui.painter().layout_no_wrap(
-                            label.clone(),
+                            label.into(),
                             egui::FontId::proportional(12.0),
                             col,
                         );
-                        let pill_w = g.size().x + 30.0;
+                        let pill_w = 92.0;
+                        let dot_x = (pill_w - g.size().x - 10.0) * 0.5;
                         let (rect, r) =
                             ui.allocate_exact_size(Vec2::new(pill_w, 30.0), Sense::click());
                         ui.painter()
@@ -4112,35 +4331,45 @@ impl JavDbApp {
                             egui::StrokeKind::Inside,
                         );
                         ui.painter().circle_filled(
-                            egui::pos2(rect.left() + 13.0, rect.center().y),
+                            egui::pos2(rect.left() + dot_x, rect.center().y),
                             3.5,
                             col,
                         );
                         ui.painter().galley(
-                            egui::pos2(rect.left() + 22.0, rect.center().y - g.size().y * 0.5),
+                            egui::pos2(
+                                rect.left() + dot_x + 10.0,
+                                rect.center().y - g.size().y * 0.5,
+                            ),
                             g,
                             col,
                         );
-                        if r.clicked() {
+                        if r.clicked() && !self.session_checking {
                             actions.push(UiAction::CheckSession);
                         }
-                        r.on_hover_text("点击检测 JavDB Cookie 登录态");
+                        let tip = match &self.session_status {
+                            Some(Ok(status)) => {
+                                format!("{status}\n点击重新检测 JavDB Cookie 登录态")
+                            }
+                            _ => "点击检测 JavDB Cookie 登录态".to_string(),
+                        };
+                        r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tip);
 
                         ui.add_space(4.0);
-                        if ui_kit::icon_widget(ui, Icon::User, 20.0, p.text_dim)
-                            .on_hover_text("多账号凭证档案切换")
-                            .clicked()
+                        if ui_kit::toolbar_button(ui, Icon::User, "管理与切换账号档案").clicked()
                         {
+                            self.show_image_search = false;
                             self.show_profile_modal = true;
                         }
-                        ui.add_space(2.0);
-                        if ui_kit::icon_widget(ui, Icon::Image, 20.0, p.text_dim)
-                            .on_hover_text("以图搜片（上传封面/剧照，需 App JWT）")
+                        if ui_kit::toolbar_button(ui, Icon::Image, "以图搜片（需登录 App JWT）")
                             .clicked()
                         {
+                            self.show_profile_modal = false;
                             self.show_image_search = true;
                         }
-                        ui.add_space(4.0);
+                        if self.list_loading || self.detail_loading || self.session_checking {
+                            ui.add(egui::Spinner::new().size(18.0).color(p.accent_text));
+                        }
                     });
                 });
             });
@@ -4150,7 +4379,7 @@ impl JavDbApp {
         let p = c_pal();
         let width = if self.nav_collapsed { 72.0 } else { 232.0 };
         let collapsed = self.nav_collapsed;
-        let bottom_panel_height = if collapsed { 112.0 } else { 158.0 };
+        let bottom_panel_height = if collapsed { 196.0 } else { 158.0 };
 
         egui::SidePanel::left("left_nav_main")
             .exact_width(width)
@@ -4350,21 +4579,22 @@ impl JavDbApp {
                     );
                     ui.add_space(8.0);
                     if collapsed {
-                        // 折叠态：竖排主题小圆点 + 设置图标 + 电源
-                        let mut theme_pick: Option<String> = None;
-                        for (id, label, col) in crate::theme::theme_presets() {
-                            self.rail_theme_dot(ui, id, label, col, &mut theme_pick);
-                        }
-                        if let Some(id) = theme_pick {
-                            self.set_theme(&id);
-                        }
-                        if ui_kit::icon_widget(ui, Icon::Settings, 22.0, if self.view == View::Settings { p.accent_text } else { p.text_dim }).on_hover_text("设置中心").clicked() {
-                            self.open_settings_page();
-                        }
-                        ui.add_space(6.0);
-                        if ui_kit::icon_widget(ui, Icon::Power, 22.0, p.red).on_hover_text("退出程序").clicked() {
-                            self.quit_app_now();
-                        }
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            let mut theme_pick = None;
+                            for (id, label, col) in crate::theme::theme_presets() {
+                                self.rail_theme_dot(ui, id, label, col, &mut theme_pick);
+                            }
+                            if let Some(id) = theme_pick {
+                                self.set_theme(&id);
+                            }
+                            if ui_kit::toolbar_button(ui, Icon::Settings, "设置中心").clicked() {
+                                self.open_settings_page();
+                            }
+                            if ui_kit::toolbar_button(ui, Icon::Power, "退出程序").clicked() {
+                                self.quit_app_now();
+                            }
+                        });
                         return;
                     }
                     // 线路状态卡
@@ -4376,7 +4606,7 @@ impl JavDbApp {
                         .show(ui, |ui| {
                             ui.set_width(width - 40.0);
                             ui.horizontal(|ui| {
-                                let port_up = self.cfg.tunnel.enabled && self.cfg.tunnel.is_port_listening();
+                                let port_up = self.tunnel_online;
                                 let (dot_col, st_text) = if !self.cfg.tunnel.enabled && !self.cfg.proxy.trim().is_empty() {
                                     (p.green, "自定义代理已配置")
                                 } else if !self.cfg.tunnel.enabled {
@@ -4384,15 +4614,15 @@ impl JavDbApp {
                                 } else if port_up {
                                     (p.green, "SSH 隧道已连接")
                                 } else {
-                                    (p.accent, "SSH 隧道连接中…")
+                                    (p.accent, "SSH 隧道未连接")
                                 };
-                                ui.painter().circle_filled(ui.cursor().min + Vec2::new(5.0, 8.0), 4.0, dot_col);
-                                ui.add_space(14.0);
+                                let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 4.0, dot_col);
                                 ui.label(RichText::new(st_text).size(11.5).color(p.text));
                             });
                             let btn_txt = if self.cfg.tunnel.enabled { "关闭 SSH 隧道" } else { "配置代理 / 网络" };
                             if ui.small_button(RichText::new(btn_txt).size(10.5).color(p.accent_text)).clicked() {
-                                self.toggle_racknerd();
+                                self.network_card_action();
                             }
                         });
 
@@ -4681,7 +4911,7 @@ impl JavDbApp {
         }
     }
 
-    fn toggle_racknerd(&mut self) {
+    fn network_card_action(&mut self) {
         self.offline_demo = false;
         if self.cfg.tunnel.enabled {
             self.cfg.tunnel.enabled = false;
@@ -4694,21 +4924,7 @@ impl JavDbApp {
             self.toast("已关闭 SSH 隧道");
             return;
         }
-        if self.cfg.tunnel.ssh_host.trim().is_empty() {
-            // 未配置自建 SSH 时，跳到设置 -> 网络与线路 引导填写代理
-            self.open_settings_page();
-            self.settings_section = 1;
-            self.toast("在「代理地址」填入本机代理（如 http://127.0.0.1:7890）后点底部保存即可");
-            return;
-        }
-        self.cfg.tunnel.enabled = true;
-        self.settings_draft.tunnel.enabled = true;
-        self.images.tunnel_cfg = self.cfg.tunnel.clone();
-        let _ = save_config(&self.cfg);
-        let _ = self.cmd_tx.send(WorkerCmd::EnsureTunnel {
-            tunnel: self.cfg.tunnel.clone(),
-        });
-        self.toast("正在连接自建 SSH 隧道…");
+        self.open_settings_at(SettingsTarget::Network);
     }
 
     fn open_cloud_section(&mut self, section: CloudSection) {
@@ -4861,7 +5077,7 @@ impl JavDbApp {
         if !self.cfg.download.enabled() {
             if manual {
                 self.toast(
-                    "尚未启用下载器：请到「设置与登录 → 下载器集成」选择 qBittorrent 或 aria2",
+                    "尚未启用下载器：请到「设置中心 → 下载与自动化」选择 qBittorrent 或 aria2",
                 );
             }
             return;
@@ -4883,9 +5099,8 @@ impl JavDbApp {
 
     fn send_to_downloader(&mut self, magnet: &str, code: &str, title: &str) {
         if !self.cfg.download.enabled() {
-            self.toast("尚未启用下载器：请到「设置与登录 → 下载器集成」配置 qBittorrent 或 aria2");
-            self.view = View::Settings;
-            self.reset_settings_drafts();
+            self.toast("尚未启用下载器：请到「设置中心 → 下载与自动化」配置 qBittorrent 或 aria2");
+            self.open_settings_at(SettingsTarget::Downloader);
             return;
         }
         if magnet.trim().is_empty() {
@@ -5027,10 +5242,14 @@ impl JavDbApp {
         self.active_detail_request = 0;
         self.detail_loading = false;
         self.pending_detail_url.clear();
+        self.detail_trail.clear();
+        if self.settings_origin == View::Detail {
+            self.settings_origin = View::Browse;
+        }
         self.detail = None;
         self.detail_official = None;
         self.detail_error = None;
-        self.lightbox_url = None;
+        self.close_preview();
         self.related_lists.clear();
         self.show_submit_magnet = false;
         self.submit_busy = false;
@@ -5043,8 +5262,9 @@ impl JavDbApp {
         self.reset_reviews_state();
         self.liked_local.clear();
         self.new_review_content.clear();
-        self.active_list_request = 0;
-        self.list_loading = false;
+        if !self.offline_demo {
+            self.invalidate_browse_results();
+        }
     }
 
     fn reset_app_session(&mut self) {
@@ -5078,8 +5298,9 @@ impl JavDbApp {
         self.last_notif_check = None;
         if self.search_use_app {
             self.search_use_app = false;
-            self.active_list_request = 0;
-            self.list_loading = false;
+            if matches!(self.current_target, PageTarget::Search { .. }) && !self.offline_demo {
+                self.invalidate_browse_results();
+            }
         }
         self.update_tray_tooltip();
     }
@@ -5192,18 +5413,24 @@ impl JavDbApp {
                     .inner_margin(Margin::symmetric(16, 4)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                // 底栏比普通按钮行矮，按实际可用高度居中。避免在底栏泄露代理凭证。
+                ui.spacing_mut().interact_size.y = ui.available_height();
+                ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let port_up = self.cfg.tunnel.enabled && self.cfg.tunnel.is_port_listening();
                     let (col, short) = if !self.cfg.tunnel.enabled {
-                        (p.green, if self.cfg.proxy.trim().is_empty() { "网络直连".to_string() } else { format!("代理 {}", self.cfg.proxy) })
-                    } else if port_up {
-                        (p.green, format!("隧道 {}:{} 已连接", self.cfg.tunnel.ssh_host, self.cfg.tunnel.local_port))
+                        let status = if self.cfg.proxy.trim().is_empty() {
+                            "网络直连"
+                        } else {
+                            "已配置代理"
+                        };
+                        (p.green, status)
+                    } else if self.tunnel_online {
+                        (p.green, "SSH 隧道已连接")
                     } else {
-                        (p.accent, "隧道连接中".to_string())
+                        (p.accent, "SSH 隧道未连接")
                     };
-                    ui.painter().circle_filled(ui.cursor().min + Vec2::new(4.0, 8.0), 3.5, col);
-                    ui.add_space(12.0);
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.5, col);
                     ui.label(RichText::new(short).size(11.0).color(p.text_dim));
                     ui.separator();
                     if self.view == View::Browse && !self.list_items.is_empty() {
@@ -5440,7 +5667,16 @@ impl JavDbApp {
         }
     }
 
+    fn can_search_image(&self) -> bool {
+        let auth = &self.cfg.app_auth;
+        (auth.jwt_exp == 0 || auth.jwt_exp > subs::now_ts()) && auth.has_jwt()
+    }
+
     fn search_by_url_image(&mut self, url: &str) {
+        self.show_image_search = true;
+        if self.image_search_busy || !self.can_search_image() {
+            return;
+        }
         // 查找磁盘缓存文件；若无则后台下载并调用以图搜片
         let path = self.images.cached_file_for_url(url);
         if let Some(p) = path {
@@ -5626,7 +5862,7 @@ impl JavDbApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("规则名:");
-                    ui.add(TextEdit::singleline(&mut self.smart_draft.name).desired_width(180.0));
+                    ui.add(TextEdit::singleline(&mut self.smart_draft.name).desired_width(240.0));
                     ui.label("关键词:");
                     ui.add(
                         TextEdit::singleline(&mut self.smart_draft.keyword).desired_width(120.0),
@@ -5797,13 +6033,7 @@ impl JavDbApp {
                         ui.add_space(8.0);
                         ui.label(RichText::new("浏览首页与排行榜无需登录；「搜索影片」「查看完整磁链」「云端想看/看过同步」需要你的 JavDB Cookie。稍后在设置里随时可配。").size(12.5).color(p.text_dim));
                         ui.add_space(10.0);
-                        ui.add(
-                            TextEdit::multiline(&mut self.cookie_draft)
-                                .desired_width(ui.available_width())
-                                .desired_rows(4)
-                                .font(egui::TextStyle::Monospace)
-                                .hint_text("_jdb_session=xxxx; locale=zh-CN; over18=1\n（支持直接粘贴浏览器 Cookie 整串或 Cookie 导出 JSON）"),
-                        );
+                        ui_kit::cookie_editor(ui, &mut self.cookie_draft, 4);
                         ui.horizontal_wrapped(|ui| {
                             if ui_kit::draw_action_button(ui, Some(Icon::Folder), "从浏览器导出的 Cookie JSON 文件导入…", ui_kit::BtnKind::Secondary, true).clicked() {
                                 if let Some(path) = rfd::FileDialog::new().add_filter("Cookie JSON", &["json", "txt"]).pick_file() {
@@ -5915,7 +6145,9 @@ impl JavDbApp {
         egui::Area::new(Id::new("toasts"))
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-24.0, -42.0))
             .order(egui::Order::Tooltip)
+            .interactable(false)
             .show(ctx, |ui| {
+                ui.set_max_width(380.0);
                 for (msg, _) in self
                     .toasts
                     .iter()
@@ -5938,9 +6170,11 @@ impl JavDbApp {
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui_kit::icon_widget(ui, Icon::Check, 17.0, p.accent_text);
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(msg).size(13.0).color(p.text));
+                                ui_kit::icon_widget(ui, Icon::Info, 17.0, p.accent_text);
+                                ui.add(
+                                    egui::Label::new(RichText::new(msg).size(13.0).color(p.text))
+                                        .wrap(),
+                                );
                             });
                         });
                     ui.add_space(8.0);
@@ -6086,8 +6320,12 @@ impl JavDbApp {
                     }
                     self.reset_settings_drafts();
                 }
-                UiAction::OpenPreview(idx) => self.preview_modal = Some(idx),
+                UiAction::OpenPreview(idx) => {
+                    self.close_preview();
+                    self.preview_modal = Some(idx);
+                }
                 UiAction::OpenCoverPreview => {
+                    self.close_preview();
                     if let Some(d) = &self.detail {
                         self.lightbox_url = Some(d.cover_url.clone());
                     }
@@ -6334,4 +6572,46 @@ fn draw_app_logo(ui: &mut Ui, center: egui::Pos2, size: f32) {
         crate::theme::bold_font(size * 0.62),
         p.on_accent,
     );
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::{BrowseTab, PageTarget};
+
+    #[test]
+    fn browse_history_is_bounded_and_local_to_each_tab() {
+        let mut first = BrowseTab::home();
+        let other = BrowseTab::home();
+        first.remember(&PageTarget::Home { page: 1 });
+        assert!(first.history.is_empty());
+        for page in 2..=65 {
+            let next = PageTarget::Home { page };
+            first.remember(&next);
+            first.target = next;
+        }
+        assert_eq!(first.history.len(), 60);
+        assert_eq!(first.history.pop(), Some(PageTarget::Home { page: 64 }));
+        assert_eq!(first.history[0], PageTarget::Home { page: 5 });
+        assert!(other.history.is_empty());
+    }
+
+    #[test]
+    fn compact_search_labels_keep_the_query_and_its_number() {
+        let mut tab = BrowseTab::home();
+        for (query, number) in [
+            ("测试新标签页编号-11", Some("11")),
+            ("ABC-001", Some("001")),
+            ("测试", None),
+        ] {
+            tab.target = PageTarget::Search {
+                query: query.into(),
+                kind: "all".into(),
+                filter: "all".into(),
+                page: 1,
+                sort: "0".into(),
+            };
+            assert_eq!(tab.label(), query);
+            assert_eq!(tab.number_suffix(), number);
+        }
+    }
 }

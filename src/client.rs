@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PageTarget {
     Home {
         page: u32,
@@ -560,6 +560,12 @@ pub enum WorkerEvent {
         url: String,
         generation: u64,
         data: Result<Vec<u8>, String>,
+    },
+    /// 桌面端使用后台已解码的像素，避免主线程重复解码原图。
+    ImageReady {
+        url: String,
+        generation: u64,
+        image: Arc<egui::ColorImage>,
     },
     SessionChecked {
         request_id: u64,
@@ -1432,6 +1438,20 @@ fn test_network(base_url: &str, proxy: &str, cookie: &str) -> Result<String, Str
 }
 
 pub fn spawn_worker(timeout_secs: u64) -> (Sender<WorkerCmd>, Receiver<WorkerEvent>) {
+    spawn_worker_inner(timeout_secs, None)
+}
+
+pub(crate) fn spawn_ui_worker(
+    timeout_secs: u64,
+    ctx: &egui::Context,
+) -> (Sender<WorkerCmd>, Receiver<WorkerEvent>) {
+    spawn_worker_inner(timeout_secs, Some(ctx.clone()))
+}
+
+fn spawn_worker_inner(
+    timeout_secs: u64,
+    image_ctx: Option<egui::Context>,
+) -> (Sender<WorkerCmd>, Receiver<WorkerEvent>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
     let tunnel_mgr = Arc::new(Mutex::new(SshTunnel::new(TunnelConfig::default())));
@@ -2006,7 +2026,7 @@ pub fn spawn_worker(timeout_secs: u64) -> (Sender<WorkerCmd>, Receiver<WorkerEve
                     } => {
                         images::queue(images::ImageJob {
                             url, proxy, tunnel, generation, base_url, cache_dir, cache_key, watermark_free, image_endpoint,
-                            tunnel_mgr: tunnel_mgr.clone(), events: ev_tx.clone(),
+                            tunnel_mgr: tunnel_mgr.clone(), events: ev_tx.clone(), ctx: image_ctx.clone(),
                         });
                     }
 

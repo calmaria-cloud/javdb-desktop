@@ -19,22 +19,38 @@ pub(super) struct ImageJob {
     pub image_endpoint: String,
     pub tunnel_mgr: Arc<Mutex<SshTunnel>>,
     pub events: mpsc::Sender<WorkerEvent>,
+    pub ctx: Option<egui::Context>,
 }
 
 impl ImageJob {
-    fn finish(self, data: Result<Vec<u8>, String>) {
-        let _ = self.events.send(WorkerEvent::ImageLoaded {
-            url: self.url,
-            generation: self.generation,
-            data,
-        });
+    fn finish(self, result: Result<(Vec<u8>, image::DynamicImage), String>) {
+        let event = match (&self.ctx, result) {
+            (Some(ctx), Ok((_, decoded))) => {
+                let max_side = ctx.input(|i| i.max_texture_side);
+                let image = crate::image_cache::display_image(decoded, &self.url, max_side);
+                WorkerEvent::ImageReady {
+                    url: self.url,
+                    generation: self.generation,
+                    image: Arc::new(image),
+                }
+            }
+            (_, data) => WorkerEvent::ImageLoaded {
+                url: self.url,
+                generation: self.generation,
+                data: data.map(|(bytes, _)| bytes),
+            },
+        };
+        let _ = self.events.send(event);
+        if let Some(ctx) = self.ctx {
+            ctx.request_repaint();
+        }
     }
 
-    fn load(&self) -> Result<Vec<u8>, String> {
+    fn load(&self) -> Result<(Vec<u8>, image::DynamicImage), String> {
         let path = self.cache_dir.join(image_disk_hash(&self.cache_key));
         if let Ok(bytes) = crate::image_cache::read_cached_image(&path) {
-            if decode_image(&bytes).is_ok() {
-                return Ok(bytes);
+            if let Ok(decoded) = decode_image(&bytes) {
+                return Ok((bytes, decoded));
             }
         }
 
@@ -50,10 +66,10 @@ impl ImageJob {
         let mut last = String::new();
         for url in candidates {
             let mobile = self.watermark_free && url != self.url;
-            match public_image(&url, &proxy, &self.base_url, mobile) {
-                Ok(bytes) => {
+            match fetch_decoded(&url, &proxy, &self.base_url, mobile) {
+                Ok((bytes, decoded)) => {
                     let _ = crate::config::atomic_write_bytes(&path, &bytes);
-                    return Ok(bytes);
+                    return Ok((bytes, decoded));
                 }
                 Err(e) => last = e,
             }
@@ -95,6 +111,15 @@ pub(crate) fn public_image(
     referer: &str,
     mobile: bool,
 ) -> Result<Vec<u8>, String> {
+    fetch_decoded(url, proxy, referer, mobile).map(|(bytes, _)| bytes)
+}
+
+fn fetch_decoded(
+    url: &str,
+    proxy: &str,
+    referer: &str,
+    mobile: bool,
+) -> Result<(Vec<u8>, image::DynamicImage), String> {
     let target = http_url(url)?;
     crate::net_guard::background_gate()?;
     let client = shared_blocking_client(
@@ -128,6 +153,6 @@ pub(crate) fn public_image(
     }
     let raw = response_bytes(resp, MAX_IMAGE)?;
     let bytes = decrypt_app_image(&raw);
-    decode_image(&bytes)?;
-    Ok(bytes.into_owned())
+    let decoded = decode_image(&bytes)?;
+    Ok((bytes.into_owned(), decoded))
 }

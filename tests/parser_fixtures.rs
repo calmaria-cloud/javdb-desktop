@@ -53,6 +53,32 @@ fn parses_detail_z4m14b_with_metadata_magnets_and_samples() {
     assert!((d.magnets[0].size_mb - 4280.0).abs() < 0.1);
     assert!(d.magnets[0].tags.iter().any(|t| t == "高清"));
     assert_eq!(d.samples.len(), 20);
+    assert_eq!(d.samples.len(), d.sample_thumbs.len());
+    assert!(d.samples[0].ends_with("/z4m14b_l_0.jpg"));
+    assert!(d.sample_thumbs[0].ends_with("/z4m14b_s_0.jpg"));
+}
+
+#[test]
+fn missing_or_lazy_thumbnail_does_not_shift_sample_indices() {
+    let html = r#"
+        <img class="video-cover" src="/placeholder.jpg" data-original="/covers/main.jpg">
+        <a class="tile-item" href="/samples/first.jpg"></a>
+        <a class="tile-item" href="/samples/second.jpg">
+            <img src="/placeholder.png" data-src="//cdn.example/second-small.jpg">
+        </a>
+        <a class="tile-item" href="/samples/third.jpg"><img src="/third-small.jpg"></a>
+    "#;
+    let d = parse_movie_detail(html, "https://mirror.example/v/demo").unwrap();
+    assert_eq!(d.cover_url, "https://mirror.example/covers/main.jpg");
+    assert_eq!(d.samples[1], "https://mirror.example/samples/second.jpg");
+    assert_eq!(
+        d.sample_thumbs,
+        [
+            "",
+            "https://cdn.example/second-small.jpg",
+            "https://mirror.example/third-small.jpg"
+        ]
+    );
 }
 
 #[test]

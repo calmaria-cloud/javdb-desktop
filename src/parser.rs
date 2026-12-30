@@ -46,13 +46,15 @@ pub fn resolve_url(base: &str, raw: &str) -> String {
     raw.to_string()
 }
 
-fn abs_url(doc: &Html, raw: &str) -> String {
-    let base = doc
-        .select(&sel("base[href]"))
-        .next()
-        .and_then(|e| e.value().attr("href"))
-        .unwrap_or("https://javdb.com");
-    resolve_url(base, raw)
+/// 优先使用延迟加载的实际图片，避免将占位图写进封面和截图缓存。
+fn image_url(img: ElementRef<'_>, base: &str) -> String {
+    ["data-src", "data-original", "src"]
+        .into_iter()
+        .filter_map(|attr| img.value().attr(attr))
+        .filter(|src| !src.trim().is_empty())
+        .map(|src| resolve_url(base, src))
+        .find(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .unwrap_or_default()
 }
 
 fn parse_score(text: &str) -> Option<f32> {
@@ -158,8 +160,7 @@ fn parse_movie_from_item(item: &ElementRef, base_url: &str) -> Option<MovieSumma
     let img = a
         .select(&sel(".cover img, img"))
         .next()
-        .and_then(|e| e.value().attr("src").or_else(|| e.value().attr("data-src")))
-        .map(|s| resolve_url(base_url, s))
+        .map(|img| image_url(img, base_url))
         .unwrap_or_default();
 
     let score_text = a
@@ -362,6 +363,12 @@ pub fn parse_movie_detail(html: &str, final_url: &str) -> Result<MovieDetail, St
     }
     let doc = Html::parse_document(html);
     let origin = resolve_origin(final_url);
+    let media_base = doc
+        .select(&sel("base[href]"))
+        .next()
+        .and_then(|e| e.value().attr("href"))
+        .filter(|base| !base.trim().is_empty())
+        .unwrap_or(final_url);
     let detail_sel = sel("div.video-detail");
     let root = doc
         .select(&detail_sel)
@@ -421,10 +428,9 @@ pub fn parse_movie_detail(html: &str, final_url: &str) -> Result<MovieDetail, St
     }
 
     detail.cover_url = root
-        .select(&sel("img.video-cover[src]"))
+        .select(&sel("img.video-cover"))
         .next()
-        .and_then(|e| e.value().attr("src"))
-        .map(|s| abs_url(&doc, s))
+        .map(|img| image_url(img, media_base))
         .unwrap_or_default();
 
     for (label, block) in panel_value_blocks(&doc) {
@@ -455,28 +461,30 @@ pub fn parse_movie_detail(html: &str, final_url: &str) -> Result<MovieDetail, St
         .select(&sel("video#preview-video source[src], video#preview-video[src]"))
         .next()
         .and_then(|e| e.value().attr("src"))
-        .map(|s| abs_url(&doc, s))
+        .map(|s| resolve_url(media_base, s))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             doc.select(&sel("[data-movie-detail-target='previewVideo'][data-url], video[data-url*='preview_url']"))
                 .next()
                 .and_then(|e| e.value().attr("data-url"))
-                .map(|s| abs_url(&doc, s))
+                .map(|s| resolve_url(media_base, s))
                 .unwrap_or_default()
         });
 
     let gallery_sel = sel("a.tile-item[data-fancybox='gallery'], a.tile-item[href*='samples']");
+    let image_sel = sel("img[data-src], img[data-original], img[src]");
+    let image_src = |a: &ElementRef<'_>| {
+        a.select(&image_sel)
+            .next()
+            .map(|img| image_url(img, media_base))
+            .unwrap_or_default()
+    };
     for a in doc.select(&gallery_sel) {
-        let href = a.value().attr("href").unwrap_or("");
-        if href.starts_with("http") || href.starts_with('/') || href.starts_with("//") {
-            detail.samples.push(abs_url(&doc, href));
-            if let Some(im) = a
-                .select(&sel("img[src]"))
-                .next()
-                .and_then(|i| i.value().attr("src"))
-            {
-                detail.sample_thumbs.push(abs_url(&doc, im));
-            }
+        let href = a.value().attr("href").unwrap_or("").trim();
+        if href.starts_with("https://") || href.starts_with("http://") || href.starts_with('/') {
+            detail.samples.push(resolve_url(media_base, href));
+            // 缺少缩略图时也保留空位，避免回退时显示下一张截图。
+            detail.sample_thumbs.push(image_src(&a));
         }
     }
 
@@ -552,12 +560,7 @@ pub fn parse_movie_detail(html: &str, final_url: &str) -> Result<MovieDetail, St
                 .map(|e| node_text(&e))
                 .or_else(|| a.value().attr("title").map(|s| s.trim().to_string()))
                 .unwrap_or_default();
-            let cover_url = a
-                .select(&sel("img[src]"))
-                .next()
-                .and_then(|i| i.value().attr("src"))
-                .map(|s| resolve_url(final_url, s))
-                .unwrap_or_default();
+            let cover_url = image_src(&a);
             group.items.push(MovieSummary {
                 id,
                 path,

@@ -4,7 +4,7 @@ use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) fn read_cached_image(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("读取图片失败：{e}"))?;
@@ -50,6 +50,20 @@ pub fn decrypt_app_image(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 }
 
 const DEFAULT_MOBILE_IMAGE_ENDPOINT: &str = "https://tp.spfcas.com/rhe951l4q";
+
+/// 相关推荐给的是竖版小图。同一 CDN 的横版封面保留文件名、分桶和查询参数。
+pub(crate) fn full_cover_url(thumb: &str) -> Option<String> {
+    if !thumb.contains("/thumbs/") || !crate::net_guard::is_image_cdn_host(thumb) {
+        return None;
+    }
+    let mut url = url::Url::parse(thumb).ok()?;
+    let path = url.path();
+    if !path.starts_with("/thumbs/") && !path.starts_with("/rhe951l4q/thumbs/") {
+        return None;
+    }
+    url.set_path(&path.replacen("/thumbs/", "/covers/", 1));
+    Some(url.into())
+}
 
 /// 将网页 CDN 图片地址（如 https://c0.jdbstatic.com/covers/xw/xxx.jpg）映射到官方 App 移动端原始图地址。
 /// 非 JavDB 系图片（如第三方头像）原样返回 None，避免误改写。
@@ -141,6 +155,28 @@ pub fn cache_disk_path(cache_dir: &std::path::Path, url: &str, watermark_free: b
     cache_dir.join(image_disk_hash(&image_cache_key(url, watermark_free)))
 }
 
+/// 网格与大图共用同一纹理。常规截图保留 1080p 细节，超大图仍保留原始磁盘缓存。
+pub(crate) fn display_image(
+    image: image::DynamicImage,
+    url: &str,
+    max_texture_side: usize,
+) -> ColorImage {
+    let limit = if url.contains("/samples/") {
+        2048
+    } else {
+        1280
+    };
+    let limit = max_texture_side.clamp(1, limit) as u32;
+    let image = if image.width().max(image.height()) > limit {
+        image.thumbnail(limit, limit)
+    } else {
+        image
+    };
+    let rgba = image.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
+}
+
 pub enum ImgState {
     Loading,
     Ready { tex: TextureHandle, w: u32, h: u32 },
@@ -150,6 +186,7 @@ pub enum ImgState {
 pub struct ImageCache {
     pub entries: HashMap<String, ImgState>,
     last_used: HashMap<String, Instant>,
+    next_trim: Option<Instant>,
     cache_dir: PathBuf,
     pub tunnel_cfg: TunnelConfig,
     pub manual_proxy: String,
@@ -164,6 +201,7 @@ impl ImageCache {
         Self {
             entries: HashMap::new(),
             last_used: HashMap::new(),
+            next_trim: None,
             cache_dir,
             tunnel_cfg: TunnelConfig::default(),
             manual_proxy: String::new(),
@@ -177,8 +215,22 @@ impl ImageCache {
         self.last_used.insert(url.to_string(), Instant::now());
     }
 
+    pub(crate) fn trim_if_due(&mut self) {
+        if self.next_trim.is_some_and(|due| Instant::now() >= due) {
+            self.evict_if_needed();
+        }
+    }
+
     pub fn evict_if_needed(&mut self) {
-        if self.entries.len() <= self.max_memory_entries {
+        // 48M 个 RGBA 像素加上缩小采样层约为 256 MiB。按实际纹理尺寸计数。
+        const MAX_PIXELS: usize = 48 * 1024 * 1024;
+        self.next_trim = None;
+        let pixels = |entry: &ImgState| match entry {
+            ImgState::Ready { w, h, .. } => *w as usize * *h as usize,
+            _ => 0,
+        };
+        let mut total_pixels = self.entries.values().map(pixels).sum::<usize>();
+        if self.entries.len() <= self.max_memory_entries && total_pixels <= MAX_PIXELS {
             return;
         }
         let mut ready: Vec<(String, Instant)> = self
@@ -196,14 +248,27 @@ impl ImageCache {
         let target = self
             .max_memory_entries
             .saturating_sub((self.max_memory_entries / 8).min(32));
-        let mut cur = self.entries.len();
         for (url, _) in ready {
-            if cur <= target {
+            if self.entries.len() <= target && total_pixels <= MAX_PIXELS {
                 break;
             }
-            self.entries.remove(&url);
+            // 一屏可能同时显示很多图，避免一边显示、一边淘汰和重新请求同一张。
+            if self.entries.len() <= self.max_memory_entries
+                && self
+                    .last_used
+                    .get(&url)
+                    .is_some_and(|t| t.elapsed().as_secs() == 0)
+            {
+                continue;
+            }
+            if let Some(removed) = self.entries.remove(&url) {
+                total_pixels -= pixels(&removed);
+            }
             self.last_used.remove(&url);
-            cur -= 1;
+        }
+        // 最后一批图片下载完成后也要回收已离屏的纹理，避免快速翻页后一直超出预算。
+        if total_pixels > MAX_PIXELS {
+            self.next_trim = Some(Instant::now() + Duration::from_secs(1));
         }
     }
 
@@ -216,6 +281,7 @@ impl ImageCache {
         self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
         self.last_used.clear();
+        self.next_trim = None;
     }
 
     pub fn set_cache_dir(&mut self, dir: PathBuf) {
@@ -254,6 +320,37 @@ impl ImageCache {
         let path = self.cached_file_for_url(url)?;
         let bytes = read_cached_image(&path).ok()?;
         decode_image(&bytes).ok().map(|image| image.into_rgba8())
+    }
+
+    /// 大图和小图使用各自的缓存键。大图加载中可以沿用已就绪的小图，
+    /// 只有大图失败时才另发小图请求，重试成功后自动换回大图。
+    pub(crate) fn request_with_fallback(
+        &mut self,
+        ctx: &Context,
+        cmd_tx: &Sender<WorkerCmd>,
+        url: &str,
+        thumb: &str,
+        proxy: &str,
+        base_url: &str,
+    ) -> Option<(TextureHandle, u32, u32)> {
+        let image = self.request(ctx, cmd_tx, url, proxy, base_url);
+        if image.is_some() || thumb.is_empty() || url == thumb {
+            return image;
+        }
+        if url.is_empty()
+            || matches!(self.entries.get(url), Some(ImgState::Failed(_)))
+            || matches!(self.entries.get(thumb), Some(ImgState::Ready { .. }))
+        {
+            return self.request(ctx, cmd_tx, thumb, proxy, base_url);
+        }
+        None
+    }
+
+    pub(crate) fn retry_failed(&mut self, url: &str) {
+        if matches!(self.entries.get(url), Some(ImgState::Failed(_))) {
+            self.entries.remove(url);
+            self.last_used.remove(url);
+        }
     }
 
     pub fn request(
@@ -329,35 +426,42 @@ impl ImageCache {
     }
 
     pub fn handle_event(&mut self, ctx: &Context, ev: &WorkerEvent) {
-        let WorkerEvent::ImageLoaded {
-            url,
-            data,
-            generation,
-        } = ev
-        else {
-            return;
+        let (url, generation) = match ev {
+            WorkerEvent::ImageReady {
+                url, generation, ..
+            }
+            | WorkerEvent::ImageLoaded {
+                url, generation, ..
+            } => (url, generation),
+            _ => return,
         };
         if *generation != self.generation
             || !matches!(self.entries.get(url), Some(ImgState::Loading))
         {
             return;
         }
-        let state = match data
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|bytes| decode_image(bytes))
-        {
-            Ok(img) => {
-                let img = if img.width().max(img.height()) > 1280 {
-                    img.thumbnail(1280, 1280)
-                } else {
-                    img
-                };
-                let rgba = img.into_rgba8();
-                let (w, h) = rgba.dimensions();
-                let ci = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                let tex = ctx.load_texture(url.clone(), ci, TextureOptions::LINEAR);
-                ImgState::Ready { tex, w, h }
+        let decoded = match ev {
+            WorkerEvent::ImageReady { image, .. } => Ok(image.clone()),
+            // 保留非 UI 客户端按原始字节传递的接口。
+            WorkerEvent::ImageLoaded { data, .. } => data
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|bytes| decode_image(bytes))
+                .map(|img| display_image(img, url, ctx.input(|i| i.max_texture_side)).into()),
+            _ => return,
+        };
+        let state = match decoded {
+            Ok(image) => {
+                let [w, h] = image.size;
+                // 缩小显示时过滤高频锯齿，1:1 预览仍使用原始纹理。
+                let options =
+                    TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+                let tex = ctx.load_texture(url.clone(), image, options);
+                ImgState::Ready {
+                    tex,
+                    w: w as u32,
+                    h: h as u32,
+                }
             }
             Err(e) => ImgState::Failed(e),
         };
@@ -418,6 +522,167 @@ pub fn clean_image_disk_cache(dir: &std::path::Path, max_age_days: u64) -> usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn related_covers_upgrade_only_known_cdn_thumbnail_paths() {
+        let detail = crate::parser::parse_movie_detail(
+            include_str!("../tests/fixtures/detail_z4m14b.html"),
+            "https://javdb.com/v/z4m14b",
+        )
+        .unwrap();
+        let thumb = &detail.related_groups[0].items[0].cover_url;
+        assert_eq!(
+            full_cover_url(thumb).as_deref(),
+            Some("https://c0.jdbstatic.com/covers/a8/a8Bad4.jpg")
+        );
+        assert_eq!(
+            full_cover_url("https://tp.spfcas.com/rhe951l4q/thumbs/ab/Ab.jpg?v=1").as_deref(),
+            Some("https://tp.spfcas.com/rhe951l4q/covers/ab/Ab.jpg?v=1")
+        );
+        for other in [
+            "https://example.org/thumbs/ab/Ab.jpg",
+            "https://jdbstatic.com.example.org/thumbs/ab/Ab.jpg",
+            "https://c0.jdbstatic.com/covers/ab/Ab.jpg?ref=/thumbs/old",
+            "https://c0.jdbstatic.com/actors/thumbs/ab/Ab.jpg",
+        ] {
+            assert!(full_cover_url(other).is_none());
+        }
+    }
+
+    #[test]
+    fn original_and_thumbnail_have_independent_requests_and_cache_entries() {
+        let mut images = ImageCache::new(PathBuf::new());
+        images.set_watermark_free(false);
+        let ctx = Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let full = "https://cdn.invalid/samples/ab/Ab_l_0.jpg";
+        let small = "https://cdn.invalid/samples/ab/Ab_s_0.jpg";
+        let request = |cache: &mut ImageCache| {
+            cache.request_with_fallback(&ctx, &tx, full, small, "", "https://site.invalid")
+        };
+        assert!(request(&mut images).is_none());
+        assert!(request(&mut images).is_none());
+        assert!(
+            matches!(rx.try_recv(), Ok(WorkerCmd::FetchImage { url, cache_key, .. })
+            if url == full && cache_key == full)
+        );
+        assert!(rx.try_recv().is_err());
+
+        let finish = |cache: &mut ImageCache, url: &str, data| {
+            cache.handle_event(
+                &ctx,
+                &WorkerEvent::ImageLoaded {
+                    url: url.to_string(),
+                    generation: cache.generation,
+                    data,
+                },
+            );
+        };
+        let png = |w, h| {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(w, h)
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .unwrap();
+            Ok(buf.into_inner())
+        };
+        finish(&mut images, full, Err("404".into()));
+        assert!(request(&mut images).is_none());
+        assert!(
+            matches!(rx.try_recv(), Ok(WorkerCmd::FetchImage { url, cache_key, .. })
+            if url == small && cache_key == small)
+        );
+        finish(&mut images, small, png(16, 9));
+        assert_eq!(request(&mut images).unwrap().0.size(), [16, 9]);
+
+        // 模拟重试窗口到期。大图回来前仍用缓存的小图，成功后网格与预览共用纹理。
+        images.last_used.remove(full);
+        assert_eq!(request(&mut images).unwrap().0.size(), [16, 9]);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::FetchImage { url, .. }) if url == full));
+        finish(&mut images, full, png(640, 360));
+        let (tex, w, h) = request(&mut images).unwrap();
+        assert_eq!((w, h), (640, 360));
+        let preview = images.request(&ctx, &tx, full, "", "").unwrap();
+        assert_eq!(tex.id(), preview.0.id());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn display_images_keep_hd_samples_and_obey_renderer_limits() {
+        let sample = "https://cdn.invalid/samples/a.jpg";
+        let hd = || image::DynamicImage::new_rgb8(1920, 1080);
+        assert_eq!(display_image(hd(), sample, 4096).size, [1920, 1080]);
+        assert_eq!(display_image(hd(), sample, 1024).size, [1024, 576]);
+        let large = image::DynamicImage::new_rgb8(2400, 1200);
+        assert_eq!(display_image(large, sample, 4096).size, [2048, 1024]);
+    }
+
+    #[test]
+    fn manual_retry_keeps_the_inflight_request_and_ignores_stale_pixels() {
+        let ctx = Context::default();
+        let mut cache = ImageCache::new(PathBuf::new());
+        let url = "http://cdn.invalid/samples/sample.jpg";
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = |c: &mut ImageCache| c.request(&ctx, &tx, url, "", "");
+        cache
+            .entries
+            .insert(url.into(), ImgState::Failed("404".into()));
+        cache.touch(url);
+        assert!(request(&mut cache).is_none());
+        assert!(rx.try_recv().is_err());
+        cache.retry_failed(url);
+        assert!(request(&mut cache).is_none());
+        assert!(rx.try_recv().is_ok());
+        cache.retry_failed(url);
+        assert!(request(&mut cache).is_none());
+        assert!(rx.try_recv().is_err());
+        let event = |generation| WorkerEvent::ImageReady {
+            url: url.to_string(),
+            generation,
+            image: std::sync::Arc::new(ColorImage::new([96, 54], egui::Color32::BLACK)),
+        };
+        cache.handle_event(&ctx, &event(cache.generation + 1));
+        assert!(request(&mut cache).is_none());
+        cache.handle_event(&ctx, &event(cache.generation));
+        assert_eq!(request(&mut cache).unwrap().0.size(), [96, 54]);
+    }
+
+    #[test]
+    fn oversized_batch_releases_offscreen_images_without_another_download() {
+        let ctx = Context::default();
+        let mut cache = ImageCache::new(PathBuf::new());
+        // 只模拟纹理元数据，避免测试本身分配数百兆像素缓冲区。
+        let tex = ctx.load_texture(
+            "mock",
+            ColorImage::new([1, 1], egui::Color32::BLACK),
+            TextureOptions::LINEAR,
+        );
+        for i in 0..14 {
+            let key = format!("sample{i}");
+            cache.touch(&key);
+            cache.entries.insert(
+                key,
+                ImgState::Ready {
+                    tex: tex.clone(),
+                    w: 2048,
+                    h: 2048,
+                },
+            );
+        }
+        cache.evict_if_needed();
+        assert!(cache.next_trim.is_some());
+        assert_eq!(cache.entries.len(), 14);
+        let now = Instant::now();
+        for key in ["sample2", "sample4"] {
+            cache
+                .last_used
+                .insert(key.into(), now - Duration::from_secs(2));
+        }
+        cache.next_trim = Some(now);
+        cache.trim_if_due();
+        assert_eq!(cache.entries.len(), 12);
+        assert!(!cache.entries.contains_key("sample2") && !cache.entries.contains_key("sample4"));
+        assert!(cache.next_trim.is_none());
+    }
 
     #[test]
     fn mixed_cache_folder_keeps_unrelated_files() {

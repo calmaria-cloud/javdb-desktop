@@ -1071,6 +1071,10 @@ mod tests {
     }
 
     fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) {
+        // Windows 上新连接可能继承监听器的非阻塞模式，首个请求包尚未送达时不能直接断开。
+        stream
+            .set_nonblocking(false)
+            .expect("blocking mock WebDAV stream");
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
         let mut buf = Vec::new();

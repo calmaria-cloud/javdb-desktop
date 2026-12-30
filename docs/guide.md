@@ -91,7 +91,8 @@ Cookie 与登录令牌可用于访问账号。只在本人可信的电脑上导�
 | 部分封面加载慢 | 检查网络和图片来源设置。可暂时关闭原图选项以测试网页图片加载。 |
 | 在线验车显示未收录 | WhatsLink 暂无对应记录，仅凭此结果无法判断链接是否有效。 |
 | 订阅没有系统通知 | 确保客户端仍在运行，检查订阅轮询、客户端通知开关及 Windows 免打扰设置。 |
-| 如何获取新版本 | 在本仓库的 [Releases](https://github.com/calmaria-cloud/javdb-desktop/releases) 查看最新版本。手动安装前建议先备份资料，勿使用来源不明的更新清单。 |
+| 如何获取新版本 | 在「设置 → 外观与系统」中点击「检查更新」，或查看 [Releases](https://github.com/calmaria-cloud/javdb-desktop/releases)。检查不会自动安装。手动安装前请先备份资料。 |
+| 还看到旧的 v1.1.1 提示 | 先点左侧「退出」再重开，重新检查。v1.1.1 是首发改号前的历史版本。若已安装，请保留现有数据并做好备份，等待高于 v1.1.1 的正式版本，避免覆盖安装低版本。 |
 
 仍有问题时，请[提交 Issue](https://github.com/calmaria-cloud/javdb-desktop/issues/new/choose)，附上系统、客户端版本、复现步骤和错误提示。「设置 → 网络与线路」可导出脱敏诊断包。请先在本地检查，仅摘录必要内容，隐藏账号、路径、IP、令牌和个人记录。
 
@@ -106,3 +107,5 @@ cargo build --release --locked
 ```
 
 默认生成 `target\release\javdb-desktop.exe`。以上步骤构建的是 v1.0.0 源码对应的应用，不包含安装向导和发布者的签名。
+
+维护者可以查看[更新包制作与验证流程](updates.md)。

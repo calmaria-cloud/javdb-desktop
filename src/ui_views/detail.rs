@@ -23,7 +23,7 @@ impl crate::ui::JavDbApp {
         let Some(d) = detail_snapshot else { return };
         let p = ui_kit::pal();
 
-        ScrollArea::vertical().show(ui, |ui| {
+        ScrollArea::vertical().id_salt(("detail", &d.url)).show(ui, |ui| {
             let full_w = ui.available_width();
             let cover_tex = self.images.request(
                 &self.ctx,
@@ -77,13 +77,13 @@ impl crate::ui::JavDbApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width((cover_w - 24.0).max(120.0));
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         if let Some(sc) = d.score {
                                             ui_kit::icon_widget(ui, Icon::StarFill, 16.0, p.accent);
-                                            ui.add_space(2.0);
-                                            ui.label(RichText::new(format!("{:.1}", sc)).font(app_theme::bold_font(20.0)).color(p.accent_text));
-                                            if !d.score_text.is_empty() {
-                                                ui.label(RichText::new(&d.score_text).size(11.5).color(p.text_dim));
-                                            }
+                                            let summary = if d.score_text.is_empty() { format!("{sc:.2} / 5") } else { d.score_text.clone() };
+                                            ui.allocate_ui(Vec2::new(140.0, 28.0), |ui| {
+                                                ui.add(egui::Label::new(RichText::new(summary).size(12.5).color(p.text)).truncate());
+                                            });
                                         } else {
                                             ui.label(RichText::new("暂无评分").size(12.5).color(p.text_dim));
                                         }
@@ -137,9 +137,13 @@ impl crate::ui::JavDbApp {
 
                                 // 第一行：大号番号 + 缓存胶囊 + loading + 右侧评分大徽章
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&d.code).font(app_theme::bold_font(30.0)).color(p.accent_text));
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let max_code_w = (ui.available_width() - 222.0).max(80.0);
+                                    let code = super::browse::layout_text_lines(ui, &d.code, app_theme::bold_font(30.0), max_code_w, 1)
+                                        .into_iter().next().unwrap_or_default();
+                                    ui.label(RichText::new(code).font(app_theme::bold_font(30.0)).color(p.accent_text)).on_hover_text(&d.code);
                                     if self.detail_from_cache {
-                                        ui_kit::chip_with(ui, Some(Icon::Database), "缓存", true);
+                                        ui_kit::status_pill(ui, "缓存", p.accent_text);
                                     }
                                     if self.detail_loading {
                                         ui.spinner();
@@ -491,7 +495,7 @@ impl crate::ui::JavDbApp {
                 ui.add(
                     TextEdit::singleline(&mut self.magnet_filter)
                         .desired_width(210.0)
-                        .hint_text("筛选关键字、分辨率、字幕组…"),
+                        .hint_text("关键词或分辨率"),
                 );
                 ui.checkbox(&mut self.magnet_only_hd, "仅高清");
                 ui.checkbox(&mut self.magnet_only_cn, "仅中字");
@@ -622,13 +626,16 @@ impl crate::ui::JavDbApp {
                 .corner_radius(Rounding::same(9))
                 .inner_margin(Margin::symmetric(12, 7))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui_kit::icon_widget(ui, Icon::Info, 16.0, p.blue);
                         ui.label(
-                            RichText::new("提示：在「设置与登录 → 下载器集成」启用 qBittorrent / aria2 后，可直接一键发送下载到下载器；当前仍可复制磁链或双击调起系统 BT。")
+                            RichText::new("可复制磁链或双击调用系统 BT。要直接发送到 qBittorrent 或 aria2，请先配置下载器。")
                                 .size(12.0)
                                 .color(p.text),
                         );
+                        if ui_kit::draw_action_button(ui, Some(Icon::Settings), "下载器设置", ui_kit::BtnKind::Ghost, true).clicked() {
+                            self.open_settings_at(SettingsTarget::Downloader);
+                        }
                     });
                 });
         }
@@ -989,9 +996,7 @@ impl crate::ui::JavDbApp {
                             self.request_reviews(d.url.clone(), first_url, false);
                         }
                         if r_cookie {
-                            self.settings_draft = self.cfg.clone();
-                            self.cookie_draft = self.cfg.cookie_plain();
-                            self.view = View::Settings;
+                            self.open_settings_at(SettingsTarget::Cookie);
                         }
                     });
                 ui.add_space(10.0);
@@ -1014,9 +1019,7 @@ impl crate::ui::JavDbApp {
                     )
                     .clicked()
                     {
-                        self.settings_draft = self.cfg.clone();
-                        self.cookie_draft = self.cfg.cookie_plain();
-                        self.view = View::Settings;
+                        self.open_settings_at(SettingsTarget::Cookie);
                     }
                 }
             });
@@ -1044,6 +1047,7 @@ impl crate::ui::JavDbApp {
             );
         }
 
+        let logged_in = !self.cfg.cookie_plain().is_empty();
         let mut pending_like: Option<String> = None;
         let mut pending_card: Option<ReviewItem> = None;
         let mut pending_copy_mag: Option<(String, bool)> = None;
@@ -1153,16 +1157,14 @@ impl crate::ui::JavDbApp {
                 }
 
                 ui.add_space(4.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui_kit::right_action_row(ui, |ui| {
                     let already_liked = self.liked_local.contains(&r.like_url);
                     let like_label = if already_liked {
                         format!("已赞 ({})", r.likes)
                     } else {
                         format!("赞 ({})", r.likes)
                     };
-                    let can_like = !self.review_action_busy
-                        && !r.like_url.is_empty()
-                        && !self.cfg.cookie_plain().is_empty();
+                    let can_like = !self.review_action_busy && !r.like_url.is_empty() && logged_in;
                     if ui_kit::draw_action_button(
                         ui,
                         Some(if already_liked {
@@ -1178,7 +1180,9 @@ impl crate::ui::JavDbApp {
                         },
                         can_like,
                     )
-                    .on_hover_text(if self.cfg.cookie_plain().is_empty() {
+                    .on_hover_text(if r.like_url.is_empty() {
+                        "此条短评未提供点赞入口"
+                    } else if !logged_in {
                         "需要先在设置中配置 Cookie"
                     } else {
                         "给这条短评点赞"
@@ -1250,7 +1254,7 @@ impl crate::ui::JavDbApp {
             }
         });
 
-        if !self.cfg.cookie_plain().is_empty() {
+        if logged_in {
             ui.add_space(14.0);
             ui_kit::section_card(
                 ui,
@@ -1757,43 +1761,54 @@ fn draw_samples_tab(
     });
     ui.add_space(10.0);
 
-    let thumbs: Vec<String> = if d.sample_thumbs.len() == d.samples.len() {
-        d.sample_thumbs.clone()
-    } else {
-        d.samples.clone()
-    };
-
     // 多行响应式缩略图网格：按可用宽度自适应每行 3~5 张，精确列宽不溢出
     let avail = (ui.available_width() - 18.0).max(300.0);
     let cols = ((avail / 240.0).floor() as usize).clamp(3, 5);
     let gap = 12.0;
     let thumb_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(140.0);
-    let thumb_h = thumb_w * 0.58;
-    let items: Vec<&String> = thumbs.iter().take(40).collect();
-    // 用显式索引循环绘制
-    for row in 0..items.len().div_ceil(cols) {
+    let thumb_h = thumb_w * 9.0 / 16.0;
+    for (row, samples) in d.samples.chunks(cols).enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for c in 0..cols {
+            for (c, sample) in samples.iter().enumerate() {
                 let idx = row * cols + c;
-                if idx >= items.len() {
-                    break;
-                }
-                let thumb = items[idx];
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), Sense::click());
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let thumb = d.sample_thumbs.get(idx).map(String::as_str).unwrap_or("");
                 ui.painter()
                     .rect_filled(rect, Rounding::same(8), p.bg_input);
-                if let Some((tex, tw, th)) = app.images.request(
+                if let Some((tex, _, _)) = app.images.request_with_fallback(
                     &app.ctx,
                     &app.cmd_tx,
+                    sample,
                     thumb,
                     &app.cfg.proxy,
                     &app.cfg.base_url,
                 ) {
-                    ui_kit::paint_cover_crop(ui, rect, &tex, tw, th, 8);
+                    ui_kit::paint_image_fit(ui, rect, &tex, 8);
                 } else {
                     ui_kit::draw_icon(ui.painter(), rect.center(), 22.0, Icon::Image, p.text_faint);
+                }
+                let failed = matches!(app.images.entries.get(sample), Some(ImgState::Failed(_)));
+                if failed {
+                    let status =
+                        if matches!(app.images.entries.get(thumb), Some(ImgState::Ready { .. })) {
+                            "缩略图"
+                        } else if matches!(app.images.entries.get(thumb), Some(ImgState::Loading)) {
+                            "正在加载缩略图"
+                        } else {
+                            "加载失败"
+                        };
+                    ui_kit::badge(
+                        ui.painter(),
+                        rect.min + Vec2::splat(6.0),
+                        status,
+                        Color32::WHITE,
+                        Color32::from_black_alpha(202),
+                    );
                 }
                 let border_c = if resp.hovered() { p.accent } else { p.border };
                 let sw = if resp.hovered() { 1.6_f32 } else { 1.0_f32 };
@@ -1810,7 +1825,11 @@ fn draw_samples_tab(
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                resp.on_hover_text(format!("点击大图预览 #{}", idx + 1));
+                resp.on_hover_text(if failed {
+                    "原图加载失败，打开预览后可重试".to_string()
+                } else {
+                    format!("点击查看第 {} 张原图", idx + 1)
+                });
             }
         });
         ui.add_space(gap);

@@ -326,6 +326,9 @@ impl crate::ui::JavDbApp {
     }
 
     pub(in crate::ui) fn draw_cloud(&mut self, ui: &mut Ui, actions: &mut Vec<UiAction>) {
+        if self.cloud_page_path.is_empty() && !self.cloud_loading {
+            self.open_cloud_section(self.cloud_section);
+        }
         let p = ui_kit::pal();
         ui_kit::page_header(
             ui,
@@ -432,9 +435,7 @@ impl crate::ui::JavDbApp {
                         )
                         .clicked()
                         {
-                            self.settings_draft = self.cfg.clone();
-                            self.cookie_draft = self.cfg.cookie_plain();
-                            self.view = View::Settings;
+                            self.open_settings_at(SettingsTarget::Cookie);
                         }
                     });
                 },
@@ -624,9 +625,7 @@ impl crate::ui::JavDbApp {
                 if self.cfg.cookie_plain().is_empty() {
                     let resp = ui_kit::empty_state(ui, Icon::Cloud, "该分类暂无内容或未登录", "当前分类下暂时没有内容（或 Cookie 无查看权限），登录 Cookie 后即可查看完整云端资料", Some("去填入登录 Cookie"));
                     if resp.map(|r| r.clicked()).unwrap_or(false) {
-                        self.settings_draft = self.cfg.clone();
-                        self.cookie_draft = self.cfg.cookie_plain();
-                        self.view = View::Settings;
+                        self.open_settings_at(SettingsTarget::Cookie);
                     }
                 } else {
                     ui_kit::empty_state(ui, Icon::Cloud, "该分类暂无内容", "该分类下暂时没有内容，可切换其他云端分类查看", None);
@@ -856,7 +855,7 @@ impl crate::ui::JavDbApp {
                     .corner_radius(Rounding::same(8))
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("自动检查已关闭（可在「设置与登录 → 订阅追更」开启，或手动点「立即检查更新」）").size(11.5).color(p.accent_text));
+                        ui.label(RichText::new("自动检查已关闭（可在「设置中心 → 订阅与推送」开启，或手动点「立即检查更新」）").size(11.5).color(p.accent_text));
                     });
             }
 
@@ -1088,7 +1087,7 @@ impl crate::ui::JavDbApp {
                     self.refresh_downloads(true);
                 }
                 if ui_kit::draw_action_button(ui, Some(Icon::Settings), "下载器设置", ui_kit::BtnKind::Secondary, true).clicked() {
-                    self.open_settings_page();
+                    self.open_settings_at(SettingsTarget::Downloader);
                 }
             });
             if !self.cfg.download.enabled() {
@@ -1096,11 +1095,11 @@ impl crate::ui::JavDbApp {
                     ui,
                     Icon::Download,
                     "尚未启用下载器",
-                    "请到「设置与登录 → 下载器集成」选择 qBittorrent（Web API v2）或 aria2（JSON-RPC），填入地址与密码后保存。启用后详情页每条磁链旁会出现「发送下载」按钮，完成后可自动重命名并生成 NFO / 海报。",
+                    "请到「设置中心 → 下载与自动化」选择 qBittorrent（Web API v2）或 aria2（JSON-RPC），填入地址与密码后保存。启用后详情页每条磁链旁会出现「发送下载」按钮，完成后可自动重命名并生成 NFO / 海报。",
                     Some("去设置启用下载器"),
                 );
                 if resp.map(|r| r.clicked()).unwrap_or(false) {
-                    self.open_settings_page();
+                    self.open_settings_at(SettingsTarget::Downloader);
                 }
                 return;
             }
@@ -1352,7 +1351,7 @@ impl crate::ui::JavDbApp {
                     let resp = ui.add(
                         TextEdit::singleline(&mut self.index_query)
                             .desired_width(380.0)
-                            .hint_text("离线搜索：番号 / 中文标题 / 标签 / 磁力名称，回车搜索…"),
+                            .hint_text("离线搜索番号、标题、标签或磁链"),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         self.index_search();
