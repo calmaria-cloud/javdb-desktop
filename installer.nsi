@@ -1,6 +1,6 @@
 ﻿; NSIS Installer Script for JavDB Desktop (built by scripts\build_installer.ps1)
 !ifndef VERSION
-  !define VERSION "1.0.0"
+  !define VERSION "1.1.2"
 !endif
 !ifndef OUT_EXE
   !define OUT_EXE "javdb-desktop-v${VERSION}-setup.exe"

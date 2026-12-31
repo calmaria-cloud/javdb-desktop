@@ -9,12 +9,12 @@
     <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-3F5276?style=flat&amp;labelColor=252B3A"></a>
   </p>
   <p>
-    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/javdb-desktop-v1.0.0-setup.exe"><img src="docs/images/installer.png" alt="下载 Windows x64 安装版 EXE" width="151" height="44"></a>
-    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/javdb-desktop-v1.0.0-win64.zip"><img src="docs/images/portable.png" alt="下载 Windows x64 便携版 ZIP" width="135" height="44"></a>
+    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.1.2/javdb-desktop-v1.1.2-setup.exe"><img src="docs/images/installer.png" alt="下载 Windows x64 安装版 EXE" width="151" height="44"></a>
+    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.1.2/javdb-desktop-v1.1.2-win64.zip"><img src="docs/images/portable.png" alt="下载 Windows x64 便携版 ZIP" width="135" height="44"></a>
   </p>
   <p>
-    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/tag/v1.0.0">首版说明</a> ·
-    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/SHA256SUMS.txt">校验文件</a> ·
+    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/tag/v1.1.2">发行说明</a> ·
+    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.1.2/SHA256SUMS.txt">校验文件</a> ·
     <a href="https://github.com/calmaria-cloud/javdb-desktop/blob/main/docs/guide.md">使用指南</a> ·
     <a href="https://github.com/calmaria-cloud/javdb-desktop/issues">问题反馈</a>
   </p>
@@ -31,11 +31,11 @@
 
 ## 第一次使用
 
-1. **选一个版本。** 日常使用推荐 [安装版 EXE](https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/javdb-desktop-v1.0.0-setup.exe)，带开始菜单和卸载程序。想先试用可选 [便携版 ZIP](https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/javdb-desktop-v1.0.0-win64.zip)，完整解压后运行 `javdb-desktop.exe`。
+1. **选一个版本。** 日常使用推荐 [安装版 EXE](https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.1.2/javdb-desktop-v1.1.2-setup.exe)，带开始菜单和卸载程序。想先试用可选 [便携版 ZIP](https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.1.2/javdb-desktop-v1.1.2-win64.zip)，完整解压后运行 `javdb-desktop.exe`。
 2. **先逛首页。** 首次启动可以跳过登录，直接看推荐和排行榜。搜索通常需要登录，请在自己的电脑上打开「设置 → 账号与凭证」导入本人的 Cookie。
 3. **收下第一部影片。** 点击封面右上角的心形加入本地收藏。在详情页给出个人评分，以后就能在收藏里筛出自己打过高分的影片。
 
-> **运行前请核对文件。** v1.0.0 的安装程序和主程序使用自签名证书，Windows 默认不信任该证书，可能出现 SmartScreen 提示。请先[核对 SHA-256](https://github.com/calmaria-cloud/javdb-desktop/blob/main/docs/guide.md#下载与校验)。来源存疑或校验不符时请停止运行。
+> **运行前请核对文件。** v1.1.2 的安装程序和主程序使用自签名证书，Windows 默认不信任该证书，可能出现 SmartScreen 提示。请先[核对 SHA-256](https://github.com/calmaria-cloud/javdb-desktop/blob/main/docs/guide.md#下载与校验)。来源存疑或校验不符时请停止运行。
 
 ## 从搜索到片库
 

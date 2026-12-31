@@ -1,24 +1,24 @@
 # JavDB Desktop 使用指南
 
-[返回项目首页](../README.md) · [下载 v1.0.0](https://github.com/calmaria-cloud/javdb-desktop/releases/tag/v1.0.0) · [常见问题](#常见问题) · [提交反馈](https://github.com/calmaria-cloud/javdb-desktop/issues/new/choose)
+[返回项目首页](../README.md) · [下载 v1.1.2](https://github.com/calmaria-cloud/javdb-desktop/releases/tag/v1.1.2) · [常见问题](#常见问题) · [提交反馈](https://github.com/calmaria-cloud/javdb-desktop/issues/new/choose)
 
 ## 下载与校验
 
-v1.0.0 适用于 **64 位 Windows**。两种包使用同一个用户数据目录，便携版也会在电脑上保存设置与浏览记录。
+v1.1.2 适用于 **64 位 Windows**。两种包使用同一个用户数据目录，便携版也会在电脑上保存设置与浏览记录。
 
 | 下载 | 适合谁 | 使用方式 |
 | --- | --- | --- |
-| [安装版 EXE](https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/javdb-desktop-v1.0.0-setup.exe) · 5.44 MiB | 经常使用 | 安装在当前用户目录，无需管理员权限，可从开始菜单打开。 |
-| [便携版 ZIP](https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/javdb-desktop-v1.0.0-win64.zip) · 7.20 MiB | 想先试用或手动管理程序文件 | 将压缩包完整解压到可写目录，运行 `javdb-desktop.exe`。 |
+| [安装版 EXE](https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.1.2/javdb-desktop-v1.1.2-setup.exe) · 5.44 MiB | 经常使用 | 安装在当前用户目录，无需管理员权限，可从开始菜单打开。 |
+| [便携版 ZIP](https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.1.2/javdb-desktop-v1.1.2-win64.zip) · 7.20 MiB | 想先试用或手动管理程序文件 | 将压缩包完整解压到可写目录，运行 `javdb-desktop.exe`。 |
 
 在下载目录打开 PowerShell，按文件类型运行其中一条命令。
 
 ```powershell
-Get-FileHash .\javdb-desktop-v1.0.0-setup.exe -Algorithm SHA256
-Get-FileHash .\javdb-desktop-v1.0.0-win64.zip -Algorithm SHA256
+Get-FileHash .\javdb-desktop-v1.1.2-setup.exe -Algorithm SHA256
+Get-FileHash .\javdb-desktop-v1.1.2-win64.zip -Algorithm SHA256
 ```
 
-将 `Hash` 列的 **64 个字符**与本仓库 [SHA256SUMS.txt](https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/SHA256SUMS.txt) 中同名文件的值逐一比较，字母大小写不影响结果。请校验下载的 ZIP 本身。
+将 `Hash` 列的 **64 个字符**与本仓库 [SHA256SUMS.txt](https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.1.2/SHA256SUMS.txt) 中同名文件的值逐一比较，字母大小写不影响结果。请校验下载的 ZIP 本身。
 
 本版安装程序和主程序使用 `CN=JavDB Desktop Dev` 自签名证书。Windows 默认不信任该证书，SmartScreen 可能发出警告。校验值一致只说明文件与发布记录相符，无法证明发布者身份。文件不一致或来源存疑时，请停止运行。也可以[审阅源码并自行构建](#从源码构建)。
 
@@ -104,11 +104,11 @@ Cookie 与登录令牌可用于访问账号。只在本人可信的电脑上导�
 准备 Windows x64、Git、稳定版 Rust 的 MSVC 工具链，以及带有「使用 C++ 的桌面开发」和 Windows SDK 的 Visual Studio Build Tools。在 x64 开发人员终端中执行以下命令。
 
 ```powershell
-git clone --branch v1.0.0 --depth 1 https://github.com/calmaria-cloud/javdb-desktop.git
+git clone --branch v1.1.2 --depth 1 https://github.com/calmaria-cloud/javdb-desktop.git
 cd javdb-desktop
 cargo build --release --locked
 ```
 
-默认生成 `target\release\javdb-desktop.exe`。以上步骤构建的是 v1.0.0 源码对应的应用，不包含安装向导和发布者的签名。
+默认生成 `target\release\javdb-desktop.exe`。以上步骤构建的是 v1.1.2 源码对应的应用，不包含安装向导和发布者的签名。
 
 维护者可以查看[更新包制作与验证流程](updates.md)。
