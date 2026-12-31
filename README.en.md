@@ -4,16 +4,14 @@
   <p><strong>Search for titles, follow new releases, and organize your local media library.</strong></p>
   <p>Unofficial Windows x64 client · Rust + egui · Chinese interface · <a href="README.md">简体中文</a></p>
   <p>
-    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/tag/v1.0.0"><img alt="Latest release" src="https://img.shields.io/github/v/release/calmaria-cloud/javdb-desktop?style=flat&amp;label=Release&amp;color=995306&amp;labelColor=252B3A"></a>
+    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/calmaria-cloud/javdb-desktop?style=flat&amp;label=Release&amp;color=995306&amp;labelColor=252B3A"></a>
     <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-3F5276?style=flat&amp;labelColor=252B3A"></a>
   </p>
   <p>
-    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/javdb-desktop-v1.0.0-setup.exe"><strong>Download installer</strong> (EXE, 5.44 MiB)</a> ·
-    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/javdb-desktop-v1.0.0-win64.zip"><strong>Portable build</strong> (ZIP, 7.20 MiB)</a>
+    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/latest"><strong>Download the latest Windows x64 release</strong></a> (installer EXE or portable ZIP)
   </p>
   <p>
-    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/SHA256SUMS.txt">SHA-256 checksums</a> ·
-    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/tag/v1.0.0">Release notes</a> ·
+    <a href="https://github.com/calmaria-cloud/javdb-desktop/releases/latest">Release notes</a> ·
     <a href="https://github.com/calmaria-cloud/javdb-desktop/issues/new/choose">Report an issue</a>
   </p>
 </div>
@@ -29,13 +27,12 @@
 
 ## Get started
 
-1. **Verify your download.** Run one of the following commands in PowerShell from your download directory. Compare all 64 characters of the hash against the matching filename in [SHA256SUMS.txt](https://github.com/calmaria-cloud/javdb-desktop/releases/download/v1.0.0/SHA256SUMS.txt).
+1. **Verify your download.** Choose the installer EXE or portable ZIP from the [latest release](https://github.com/calmaria-cloud/javdb-desktop/releases/latest), and use the `SHA256SUMS.txt` attached to that same release. In PowerShell, replace the example filename below with the actual name of your downloaded file and run the command from your download directory. Compare all 64 characters of the hash against the corresponding entry in that release's checksum file.
 2. **Open the app.** The installer runs for the current Windows user. For the portable build, extract the full ZIP and run `javdb-desktop.exe`. Both builds save user data under `%APPDATA%\JavDBDesktop`.
 3. **Explore the home page and charts as a guest.** Search usually requires an account. On a trusted computer, use Settings → Account and credentials (设置 → 账号与凭证) to import your own session cookie. Keep cookies and other credentials private.
 
 ```powershell
-Get-FileHash .\javdb-desktop-v1.0.0-setup.exe -Algorithm SHA256
-Get-FileHash .\javdb-desktop-v1.0.0-win64.zip -Algorithm SHA256
+Get-FileHash -LiteralPath '.\your-downloaded-filename' -Algorithm SHA256
 ```
 
 > The installer and application use a self-signed certificate, `CN=JavDB Desktop Dev`. Windows does not trust it by default and SmartScreen may display a warning. A matching checksum verifies the file against the published digest. It cannot establish the publisher’s identity. Stop if the source is uncertain or the checksum differs.
@@ -63,10 +60,10 @@ Snapshots include favorites, personal ratings, subscriptions, history, and local
 
 ## Build from source
 
-On Windows x64, install the stable Rust MSVC toolchain, Visual Studio Build Tools with Desktop development with C++, and the Windows SDK. In an x64 developer shell, run the following.
+On Windows x64, install the stable Rust MSVC toolchain, Visual Studio Build Tools with Desktop development with C++, and the Windows SDK. To build a specific release, replace `vX.Y.Z` with its actual Git tag, then run the following in an x64 developer shell.
 
 ```powershell
-git clone --branch v1.0.0 --depth 1 https://github.com/calmaria-cloud/javdb-desktop.git
+git clone --branch vX.Y.Z --depth 1 https://github.com/calmaria-cloud/javdb-desktop.git
 cd javdb-desktop
 cargo build --release --locked
 ```
