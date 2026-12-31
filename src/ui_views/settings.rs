@@ -1197,6 +1197,10 @@ impl crate::ui::JavDbApp {
                             .color(p.text_dim),
                     );
                 });
+                ui.checkbox(
+                    &mut self.settings_draft.appearance.compact_grid,
+                    "紧凑卡片模式（减小卡片高度与信息密度）",
+                );
             },
         );
         if let Some(id) = picked_theme {
@@ -1304,6 +1308,18 @@ impl crate::ui::JavDbApp {
                     ui.label("正在检查更新…");
                 } else if let Some(msg) = &self.update_check_msg {
                     ui.label(msg.clone());
+                }
+                if self.cfg.update.last_check_at > 0 {
+                    let ts = self.cfg.update.last_check_at as i64;
+                    let (y, mo, d) = crate::autodl::local_ymd(ts);
+                    let (h, mi) = crate::autodl::local_hhmm(ts);
+                    ui.label(
+                        RichText::new(format!(
+                            "上次检查时间：{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}"
+                        ))
+                        .size(11.0)
+                        .color(c_text_dim()),
+                    );
                 }
                 if let Some(info) = self.update_info.clone() {
                     ui.horizontal_wrapped(|ui| {
@@ -1751,7 +1767,7 @@ impl crate::ui::JavDbApp {
                 );
                 ui.label(RichText::new("设备密钥仅保存在本机并用 Windows DPAPI 加密，不会与任何其他用户共享。失效时软件会自动重新注册匿名设备。").size(11.5).color(ui_kit::pal().text_dim));
                 ui.add_space(8.0);
-                ui.label(RichText::new("如需导入你自己手机的设备三元组，可将 JSON 保存至数据目录 app_device.json（支持 device_id / device_secret 字段）。").size(11.5).color(ui_kit::pal().text_dim));
+                ui.label(RichText::new("如需使用你自己手机 App 的设备身份，可点击下方「导入设备三元组…」直接填写并加密保存（无需手动编辑文件）。").size(11.5).color(ui_kit::pal().text_dim));
                 ui.add_space(4.0);
                 let mut do_rereg = false;
                 ui.horizontal(|ui| {
@@ -1788,8 +1804,95 @@ impl crate::ui::JavDbApp {
                 if do_rereg {
                     self.start_device_reregister();
                 }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("导入设备三元组…").clicked() {
+                        self.show_device_import = true;
+                    }
+                    if summary.as_ref().is_some_and(|(_, src, _)| src == "custom") {
+                        if ui.button("清除自定义凭据（恢复自动匿名注册）").clicked()
+                        {
+                            self.device_import_status =
+                                crate::device_store::clear_custom_credentials()
+                                    .map(|_| {
+                                        "已清除自定义设备凭据，将在下次请求时自动重新注册匿名设备。"
+                                            .to_string()
+                                    })
+                                    .unwrap_or_else(|e| format!("清除失败：{e}"));
+                        }
+                    }
+                });
+                if !self.device_import_status.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&self.device_import_status)
+                            .size(11.5)
+                            .color(acc_text()),
+                    );
+                }
             },
         );
+        self.draw_device_import_modal(ui.ctx());
+    }
+
+    fn draw_device_import_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_device_import {
+            return;
+        }
+        let mut open = self.show_device_import;
+        let mut save_ok = false;
+        egui::Window::new("导入设备三元组")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label("导入本人手机 App 或自建服务的设备签名身份（device_secret 将使用 Windows DPAPI 加密后保存在本机）：");
+                ui.add_space(10.0);
+                egui::Grid::new("device_import_grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(12.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.label("device_id:");
+                        ui.text_edit_singleline(&mut self.device_import_id);
+                        ui.end_row();
+                        ui.label("device_secret:");
+                        ui.add(egui::TextEdit::singleline(&mut self.device_import_secret).password(true).desired_width(320.0));
+                        ui.end_row();
+                        ui.label("device_uuid（可选）:");
+                        ui.text_edit_singleline(&mut self.device_import_uuid);
+                        ui.end_row();
+                    });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui_kit::draw_action_button(ui, Some(Icon::Check), "校验并保存设备凭据", BtnKind::Primary, true).clicked() {
+                        match crate::device_store::set_custom_credentials(
+                            &self.device_import_id,
+                            &self.device_import_secret,
+                            &self.device_import_uuid,
+                        ) {
+                            Ok(()) => {
+                                self.device_import_secret.clear();
+                                self.device_import_status = "自定义设备凭据已加密保存并生效。".to_string();
+                                save_ok = true;
+                            }
+                            Err(e) => {
+                                self.device_import_status = format!("导入失败：{e}");
+                            }
+                        }
+                    }
+                    if ui.button("取消").clicked() {
+                        self.show_device_import = false;
+                    }
+                });
+                if !self.device_import_status.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&self.device_import_status).size(11.5).color(acc_text()));
+                }
+            });
+        if save_ok || !open {
+            self.show_device_import = false;
+        }
     }
 
     /// 网络与运行诊断中心：一键自检（站点/代理/App API/Cookie）+ 脱敏诊断包导出 + 自动更新开关

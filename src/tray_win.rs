@@ -144,11 +144,17 @@ impl TrayHandle {
 
 /// 显示并置顶唤起窗口（同进程内调用，例如托盘菜单点击）。
 pub fn show_main_window() {
+    START_MINIMIZED_HOLD.store(false, std::sync::atomic::Ordering::SeqCst);
     // 同时走原生 Win32 ShowWindow + PostMessage 唤醒，兼容已隐藏且事件循环休眠的情况
     wake_any_window();
 }
 
 pub static WAKE_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `--start-minimized` 启动后保持窗口隐藏；eframe/winit 首帧会通过 Win32 再次显示窗口，
+/// 原生窗口过程在收到显式唤醒（WM_USER_WAKE / 托盘菜单显示）前拦截非授权的 WM_SHOWWINDOW。
+pub static START_MINIMIZED_HOLD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// 点 X 是否最小化到托盘（默认 false = 点 X 真正退出进程）。
@@ -244,13 +250,18 @@ unsafe extern "system" fn native_proc(
             std::process::exit(0);
         }
         WM_USER_WAKE => {
+            START_MINIMIZED_HOLD.store(false, Ordering::SeqCst);
+            WAKE_REQUESTED.store(true, Ordering::SeqCst);
             ShowWindow(hwnd, SW_RESTORE);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             return 0;
         }
         WM_SHOWWINDOW if wparam == 1 => {
-            ShowWindow(hwnd, SW_SHOW);
+            if START_MINIMIZED_HOLD.load(Ordering::SeqCst) {
+                // 未收到用户唤醒前阻止框架首帧自动显示窗口
+                return 0;
+            }
         }
         _ => {}
     }
@@ -270,6 +281,33 @@ unsafe extern "system" fn native_proc(
     }
 }
 
+/// `--start-minimized` 下在首帧后强制把原生窗口隐藏（仅当仍处于启动隐藏状态时调用）。
+pub fn hide_native_window_if_hidden_start() {
+    #[cfg(target_os = "windows")]
+    if START_MINIMIZED_HOLD.load(std::sync::atomic::Ordering::SeqCst) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextLengthW, ShowWindow, SW_HIDE,
+        };
+        unsafe extern "system" fn cb(hwnd: windows_sys::Win32::Foundation::HWND, lp: isize) -> i32 {
+            let ctx = &mut *(lp as *mut (u32, isize));
+            let mut pid: u32 = 0;
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == ctx.0 && GetWindowTextLengthW(hwnd) > 0 {
+                ctx.1 = hwnd as isize;
+                return 0;
+            }
+            1
+        }
+        let mut data: (u32, isize) = (std::process::id(), 0);
+        unsafe {
+            EnumWindows(Some(cb), &mut data as *mut _ as isize);
+            if data.1 != 0 {
+                ShowWindow(data.1 as windows_sys::Win32::Foundation::HWND, SW_HIDE);
+            }
+        }
+    }
+}
+
 /// 跨进程唤醒：枚举所有进程标题含 `JavDB Desktop` 的主窗口（不仅当前 PID），投递 WM_SHOWWINDOW + 自定义唤醒消息。
 /// 注意：之前的 `show_main_window()` 在第二实例里只查找当前进程 PID（即新进程自己），完全找不到旧进程，这是旧窗口无法被唤起的直接原因！
 pub fn wake_existing_window() -> bool {
@@ -277,6 +315,7 @@ pub fn wake_existing_window() -> bool {
 }
 
 fn wake_any_window() -> bool {
+    START_MINIMIZED_HOLD.store(false, std::sync::atomic::Ordering::SeqCst);
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::HWND;

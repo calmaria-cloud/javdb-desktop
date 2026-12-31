@@ -125,6 +125,15 @@ impl crate::ui::JavDbApp {
                     {
                         app_search_changed = true;
                     }
+                    if self.search_use_app
+                        && matches!(&self.current_target, PageTarget::Search { kind, .. } if kind == "preview")
+                    {
+                        ui.label(
+                            RichText::new("提示：App 接口无「预览图」筛选，当前已自动回退网页搜索")
+                                .size(11.5)
+                                .color(p.accent_text),
+                        );
+                    }
                     if self.search_use_app {
                         ui.label(RichText::new("影片类型:").size(12.0).color(p.text_dim));
                         ComboBox::from_id_salt("search_app_movie_type")

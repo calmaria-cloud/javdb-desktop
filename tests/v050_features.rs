@@ -318,3 +318,43 @@ fn scraper_online_mock_pipeline() {
     assert!(nfo.contains("<actor>"), "在线抓取应写入演员标签: {nfo}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn write_actor_info_toggle_controls_nfo_actor_tags() {
+    use javdb_desktop::model::{LinkItem, MovieDetail};
+    let d = MovieDetail {
+        id: "testid1".into(),
+        code: "TEST-101".into(),
+        title: "测试影片".into(),
+        actors: vec![LinkItem {
+            name: "测试演员".into(),
+            url: "/actors/x".into(),
+        }],
+        ..Default::default()
+    };
+    let with_actor = scraper_lib::build_enhanced_nfo_with_options(&d, true);
+    let without_actor = scraper_lib::build_enhanced_nfo_with_options(&d, false);
+    assert!(with_actor.contains("<actor><name>测试演员</name></actor>"));
+    assert!(
+        !without_actor.contains("<actor>"),
+        "关闭 write_actor_info 后 NFO 不应包含演员标签: {without_actor}"
+    );
+    assert!(
+        without_actor.contains("TEST-101"),
+        "关闭演员信息不应影响番号等基础字段"
+    );
+}
+
+#[test]
+fn last_check_at_and_compact_grid_roundtrip_in_config() {
+    use javdb_desktop::config::AppConfig;
+    let mut cfg = AppConfig::default();
+    assert!(!cfg.appearance.compact_grid);
+    assert_eq!(cfg.update.last_check_at, 0);
+    cfg.appearance.compact_grid = true;
+    cfg.update.last_check_at = 1_700_123_456;
+    let s = serde_json::to_string(&cfg).unwrap();
+    let back: AppConfig = serde_json::from_str(&s).unwrap();
+    assert!(back.appearance.compact_grid);
+    assert_eq!(back.update.last_check_at, 1_700_123_456);
+}

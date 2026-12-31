@@ -117,6 +117,10 @@ pub fn is_video_file(p: &Path) -> bool {
 }
 
 pub fn build_enhanced_nfo(d: &MovieDetail) -> String {
+    build_enhanced_nfo_with_options(d, true)
+}
+
+pub fn build_enhanced_nfo_with_options(d: &MovieDetail, include_actors: bool) -> String {
     let mut s = String::new();
     s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<movie>\n");
     s.push_str(&format!("  <title>{}</title>\n", esc(&d.title)));
@@ -172,8 +176,10 @@ pub fn build_enhanced_nfo(d: &MovieDetail) -> String {
         s.push_str(&format!("  <genre>{}</genre>\n", esc(&t.name)));
         s.push_str(&format!("  <tag>{}</tag>\n", esc(&t.name)));
     }
-    for a in d.actors.iter().take(30) {
-        s.push_str(&format!("  <actor><name>{}</name></actor>\n", esc(&a.name),));
+    if include_actors {
+        for a in d.actors.iter().take(30) {
+            s.push_str(&format!("  <actor><name>{}</name></actor>\n", esc(&a.name),));
+        }
     }
     s.push_str(&format!(
         "  <uniqueid type=\"javdb\" default=\"true\">{}</uniqueid>\n",
@@ -293,7 +299,7 @@ pub fn scrape_one_video(
             d.release_date.clone(),
             actors,
             maker,
-            build_enhanced_nfo(d),
+            build_enhanced_nfo_with_options(d, cfg.write_actor_info),
             d.cover_url.clone(),
             d.samples.clone(),
         )
@@ -323,6 +329,7 @@ pub fn scrape_one_video(
             .unwrap_or_default();
         let actors_xml: String = idx_actors
             .iter()
+            .filter(|_| cfg.write_actor_info)
             .map(|a| format!("<actor><name>{}</name></actor>", esc(a)))
             .collect();
         let nfo = format!(

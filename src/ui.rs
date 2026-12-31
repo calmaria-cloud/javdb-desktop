@@ -159,6 +159,34 @@ enum InfoHubTab {
 
 const MAX_TABS: usize = 12;
 
+/// 命令面板全部预设指令（列表与分发共用此常量，单测保证无遗漏 handler）。
+pub(crate) const PALETTE_COMMANDS: [(&str, &str, Icon); 24] = [
+    ("首页", "返回 JavDB 首页推荐流", Icon::Home),
+    ("含磁链最新", "筛选有磁力链接的最新影片", Icon::Magnet),
+    ("含中文字幕", "筛选带中文字幕的作品", Icon::Subtitle),
+    ("可在线播放", "筛选支持在线播放的作品", Icon::Play),
+    ("云端收藏", "同步账号云端想看/看过/清单", Icon::Cloud),
+    ("订阅追更", "演员/系列/标签新片订阅", Icon::Bell),
+    ("本地收藏", "本地收藏的影片", Icon::Heart),
+    ("浏览历史", "最近浏览过的影片", Icon::Clock),
+    ("下载管理", "qBittorrent / aria2 任务进度", Icon::Download),
+    ("本地索引", "SQLite 本地全文检索", Icon::Database),
+    ("智能片库", "按规则自动聚合筛选影片", Icon::Wand),
+    ("媒体库刮削", "本地文件夹扫描与 NFO 刮削", Icon::Film),
+    ("演员库", "浏览演员列表与资料", Icon::Users),
+    ("每周精选", "App 每周精选推荐", Icon::Star),
+    ("App 数据", "进阶搜索 / 幸运抽片 / 排行 / 通知", Icon::Box),
+    ("幸运随机", "App 随机抽片，拯救片荒", Icon::Sparkles),
+    ("资讯帮助", "官方公告与使用帮助", Icon::Info),
+    ("以图搜片", "上传封面或剧照反向搜片", Icon::Image),
+    ("多账号", "多账号 Cookie / JWT 档案切换", Icon::User),
+    ("曜石琥珀主题", "深色琥珀金主题（默认）", Icon::Palette),
+    ("深海蓝调主题", "深海蓝配色主题", Icon::Palette),
+    ("浅色主题", "明亮云母浅色主题", Icon::Palette),
+    ("设置", "打开设置中心", Icon::Settings),
+    ("退出程序", "立即退出客户端", Icon::Power),
+];
+
 #[derive(Clone)]
 struct BrowseTab {
     title: String,
@@ -429,6 +457,7 @@ pub struct JavDbApp {
     search_kind: String,
     search_sort_by: String,
     search_use_app: bool,
+    app_search_known_last_page: Option<u32>,
     search_app_movie_type: String,
     search_app_sort_by: String,
     search_app_filter_by: String,
@@ -484,6 +513,7 @@ pub struct JavDbApp {
     quit_requested: bool,
     poll_paused: bool,
     close_to_tray: bool,
+    start_minimized_active: bool,
     clipboard: Option<arboard::Clipboard>,
     last_clipboard_text: String,
     own_clipboard_copies: Vec<(String, Instant)>,
@@ -501,6 +531,11 @@ pub struct JavDbApp {
     app_captcha_loading: bool,
     app_captcha_exp: u64,
     app_login_pwd_draft: String,
+    pub(crate) show_device_import: bool,
+    pub(crate) device_import_id: String,
+    pub(crate) device_import_secret: String,
+    pub(crate) device_import_uuid: String,
+    pub(crate) device_import_status: String,
     app_captcha_input: String,
     app_jwt_status: Option<Result<String, String>>,
     app_hub_tab: AppHubTab,
@@ -655,7 +690,7 @@ pub struct JavDbApp {
 }
 
 impl JavDbApp {
-    pub fn new(ctx: &Context, initial_open: Option<String>) -> Self {
+    pub fn new(ctx: &Context, initial_open: Option<String>, start_minimized: bool) -> Self {
         let cfg = load_config();
         // 退出登录后不得在下一次启动时重新导入 Downloads 中的旧凭据。
         let mut images = ImageCache::new(cfg.effective_image_dir());
@@ -797,6 +832,7 @@ impl JavDbApp {
             search_kind: "all".to_string(),
             search_sort_by: "0".to_string(),
             search_use_app: false,
+            app_search_known_last_page: None,
             search_app_movie_type: "all".to_string(),
             search_app_sort_by: "relevance".to_string(),
             search_app_filter_by: "all".to_string(),
@@ -852,6 +888,7 @@ impl JavDbApp {
             quit_requested: false,
             poll_paused: false,
             close_to_tray: false,
+            start_minimized_active: start_minimized,
             clipboard: None,
             last_clipboard_text: String::new(),
             own_clipboard_copies: Vec::new(),
@@ -869,6 +906,11 @@ impl JavDbApp {
             app_captcha_loading: false,
             app_captcha_exp: 0,
             app_login_pwd_draft: app_login_pwd_init,
+            show_device_import: false,
+            device_import_id: String::new(),
+            device_import_secret: String::new(),
+            device_import_uuid: String::new(),
+            device_import_status: String::new(),
             app_captcha_input: String::new(),
             app_jwt_status: if app_jwt_has {
                 Some(Ok(format!("已保存 App JWT（用户 {app_jwt_user_label}）")))
@@ -1301,6 +1343,25 @@ impl JavDbApp {
             self.prev_href = None;
             self.next_href = None;
         }
+        // G-10：切换搜索词/筛选条件时重置已知的末页缓存
+        let same_app_query = match (&self.current_target, &target) {
+            (
+                PageTarget::Search {
+                    query: q1,
+                    kind: k1,
+                    ..
+                },
+                PageTarget::Search {
+                    query: q2,
+                    kind: k2,
+                    ..
+                },
+            ) => q1 == q2 && k1 == k2,
+            _ => false,
+        };
+        if !same_app_query {
+            self.app_search_known_last_page = None;
+        }
         self.list_loading = true;
         self.list_error = None;
         self.entities.clear();
@@ -1311,6 +1372,19 @@ impl JavDbApp {
                 query, kind, page, ..
             } = &target
             {
+                // G-09：App /api/v2/search 无 preview（预览图）筛选对应值；preview 自动回退网页搜索，避免静默返回全部
+                if kind == "preview" {
+                    let _ = self.cmd_tx.send(WorkerCmd::FetchList {
+                        request_id: self.list_request_id,
+                        target: target.clone(),
+                        base_url: self.cfg.base_url.clone(),
+                        cookie: self.cfg.cookie_plain(),
+                        proxy: self.cfg.proxy.clone(),
+                        tunnel: self.cfg.tunnel.clone(),
+                        force: true,
+                    });
+                    return;
+                }
                 let _ = self.cmd_tx.send(WorkerCmd::AppSearch {
                     jwt: self.cfg.app_auth.jwt(),
                     request_id: self.list_request_id,
@@ -1598,17 +1672,32 @@ impl JavDbApp {
                                     _ => self.search_input.trim().to_string(),
                                 };
                                 self.heading = format!("搜索：{}（App 原生）", q);
+                                let cur_page = match &self.current_target {
+                                    PageTarget::Search { page, .. } => *page,
+                                    _ => 1,
+                                };
+                                // G-10：若翻到多出来的空白末页，自动退回上一页并记住末页，隐藏「下一页」按钮
+                                if ms.is_empty() && cur_page > 1 {
+                                    let fallback_page = cur_page - 1;
+                                    self.app_search_known_last_page = Some(fallback_page);
+                                    if let Some(new_target) =
+                                        target_with_page(&self.current_target, fallback_page)
+                                    {
+                                        self.fetch_list(new_target, false);
+                                    }
+                                    return;
+                                }
                                 self.list_items = ms;
                                 for m in &mut self.list_items {
                                     self.meta_overrides.apply_to_summary(m);
                                 }
                                 self.entities.clear();
-                                let cur_page = match &self.current_target {
-                                    PageTarget::Search { page, .. } => *page,
-                                    _ => 1,
-                                };
                                 self.page = cur_page;
-                                self.next_href = if has_more {
+                                let effective_has_more = has_more
+                                    && self
+                                        .app_search_known_last_page
+                                        .is_none_or(|last| cur_page < last);
+                                self.next_href = if effective_has_more {
                                     Some(format!("app:next:{cur_page}"))
                                 } else {
                                     None
@@ -2340,6 +2429,10 @@ impl JavDbApp {
                     self.update_checking = false;
                     self.update_info = None;
                     self.update_staged_exe = None;
+                    // 记录上次完成检查的时间（无论结果是否有新版本）
+                    self.cfg.update.last_check_at = crate::subs::now_ts();
+                    self.settings_draft.update.last_check_at = self.cfg.update.last_check_at;
+                    let _ = save_config(&self.cfg);
                     match result {
                         Ok(Some(info)) => {
                             self.update_check_msg = Some(if info.notes.is_empty() {
@@ -2936,6 +3029,11 @@ impl JavDbApp {
     fn handle_tray_events(&mut self, ctx: &Context) {
         let events = self.tray.as_ref().map(|t| t.drain()).unwrap_or_default();
         for ev in events {
+            if !matches!(ev, TrayCmd::HideWindow) {
+                self.start_minimized_active = false;
+                crate::tray_win::START_MINIMIZED_HOLD
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             match ev {
                 TrayCmd::ShowWindow => {
                     crate::tray_win::show_main_window();
@@ -3054,33 +3152,7 @@ impl JavDbApp {
             return;
         }
 
-        // 指令列表：(关键词/标题, 副标题, 图标)
-        let commands: Vec<(&str, &str, Icon)> = vec![
-            ("首页", "返回 JavDB 首页推荐流", Icon::Home),
-            ("含磁链最新", "筛选有磁力链接的最新影片", Icon::Magnet),
-            ("含中文字幕", "筛选带中文字幕的作品", Icon::Subtitle),
-            ("可在线播放", "筛选支持在线播放的作品", Icon::Play),
-            ("云端收藏", "同步账号云端想看/看过/清单", Icon::Cloud),
-            ("订阅追更", "演员/系列/标签新片订阅", Icon::Bell),
-            ("本地收藏", "本地收藏的影片", Icon::Heart),
-            ("浏览历史", "最近浏览过的影片", Icon::Clock),
-            ("下载管理", "qBittorrent / aria2 任务进度", Icon::Download),
-            ("本地索引", "SQLite 本地全文检索", Icon::Database),
-            ("智能片库", "按规则自动聚合筛选影片", Icon::Wand),
-            ("媒体库刮削", "本地文件夹扫描与 NFO 刮削", Icon::Film),
-            ("演员库", "浏览演员列表与资料", Icon::Users),
-            ("每周精选", "App 每周精选推荐", Icon::Star),
-            ("App 数据", "进阶搜索 / 幸运抽片 / 排行 / 通知", Icon::Box),
-            ("幸运随机", "App 随机抽片，拯救片荒", Icon::Sparkles),
-            ("资讯帮助", "官方公告与使用帮助", Icon::Info),
-            ("以图搜片", "上传封面或剧照反向搜片", Icon::Image),
-            ("多账号", "多账号 Cookie / JWT 档案切换", Icon::User),
-            ("曜石琥珀主题", "深色琥珀金主题（默认）", Icon::Palette),
-            ("深海蓝调主题", "深海蓝配色主题", Icon::Palette),
-            ("浅色主题", "明亮云母浅色主题", Icon::Palette),
-            ("设置", "打开设置中心", Icon::Settings),
-            ("退出程序", "立即退出客户端", Icon::Power),
-        ];
+        let commands = PALETTE_COMMANDS.to_vec();
         let q = self.palette_input.trim().to_lowercase();
         let filtered: Vec<(&str, &str, Icon)> = commands
             .into_iter()
@@ -3139,7 +3211,11 @@ impl JavDbApp {
                             ),
                     );
                     resp.request_focus();
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    // 回车执行选中指令：TextEdit 消费 Enter 时不保证 lost_focus() 与 key_pressed 同帧成立，
+                    // 因此直接判断输入框当前有焦点（或刚失焦）且无修饰键的 Enter。
+                    let plain_enter =
+                        ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Enter));
+                    if plain_enter && (resp.has_focus() || resp.lost_focus()) {
                         exec_cmd = Some("$$enter$$".into());
                     }
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -3292,8 +3368,88 @@ impl JavDbApp {
     }
 
     fn run_palette_command(&mut self, cmd: &str) {
-        let c = cmd.trim().to_lowercase();
-        match c.as_str() {
+        if Self::is_palette_builtin_command(cmd) {
+            self.run_palette_action(&cmd.trim().to_lowercase());
+        } else if cmd.trim().starts_with("magnet:") {
+            let _ = open::that(cmd.trim());
+            self.toast("已调起系统磁力处理器");
+        } else {
+            self.search_input = cmd.trim().to_string();
+            self.submit_search();
+        }
+    }
+
+    /// 纯判断：命令是否命中命令面板预设分发（含全部 PALETTE_COMMANDS 标题）。
+    pub(crate) fn is_palette_builtin_command(cmd: &str) -> bool {
+        matches!(
+            cmd.trim().to_lowercase().as_str(),
+            "首页"
+                | "含磁链最新"
+                | "含中文字幕"
+                | "可在线播放"
+                | "云端收藏"
+                | "本地收藏"
+                | "浏览历史"
+                | "磁力收藏"
+                | "演员库"
+                | "每周精选"
+                | "曜石琥珀主题"
+                | "深海蓝调主题"
+                | "浅色主题"
+                | "退出程序"
+                | "多账号"
+                | "媒体库"
+                | "刮削"
+                | "media"
+                | "媒体库刮削"
+                | "智能片库"
+                | "片库"
+                | "smart"
+                | "账号"
+                | "profile"
+                | "以图搜片"
+                | "图搜"
+                | "image"
+                | "订阅"
+                | "subs"
+                | "订阅追更"
+                | "下载"
+                | "下载管理"
+                | "downloads"
+                | "索引"
+                | "本地索引"
+                | "index"
+                | "资讯"
+                | "帮助"
+                | "文章"
+                | "info"
+                | "资讯帮助"
+                | "app"
+                | "app 数据"
+                | "app数据"
+                | "设置"
+                | "settings"
+                | "通知"
+                | "notify"
+                | "浅色"
+                | "light"
+                | "深海"
+                | "ocean"
+                | "蓝调"
+                | "深色"
+                | "dark"
+                | "主题"
+                | "自动主题"
+                | "最近磁力"
+                | "磁搜"
+                | "幸运"
+                | "lucky"
+                | "幸运随机"
+        )
+    }
+
+    fn run_palette_action(&mut self, c: &str) {
+        match c {
             "首页" => self.navigate(PageTarget::Home { page: 1 }, true),
             "含磁链最新" => self.navigate(
                 PageTarget::Url {
@@ -3316,6 +3472,10 @@ impl JavDbApp {
                 },
                 true,
             ),
+            "云端收藏" => {
+                let sec = self.cloud_section;
+                self.open_cloud_section(sec);
+            }
             "本地收藏" => self.view = View::Favorites,
             "浏览历史" => self.view = View::History,
             "磁力收藏" => self.view = View::Magnets,
@@ -3351,13 +3511,9 @@ impl JavDbApp {
             "幸运" | "lucky" | "幸运随机" => self.open_app_hub_tab(AppHubTab::Lucky),
             "最近磁力" | "磁搜" => self.search_input = "START".into(),
             _ => {
-                if cmd.trim().starts_with("magnet:") {
-                    let _ = open::that(cmd.trim());
-                    self.toast("已调起系统磁力处理器");
-                } else {
-                    self.search_input = cmd.trim().to_string();
-                    self.submit_search();
-                }
+                // is_palette_builtin_command 已覆盖所有内置分支；这里是防御性兜底。
+                self.search_input = c.to_string();
+                self.submit_search();
             }
         }
     }
@@ -3680,9 +3836,19 @@ impl JavDbApp {
             .store(self.close_to_tray, std::sync::atomic::Ordering::SeqCst);
         // 被第二实例或外部 WM_USER_WAKE 消息唤醒：立即恢复窗口可见（即使此前处于托盘隐藏休眠状态）
         if crate::tray_win::WAKE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.start_minimized_active = false;
+            crate::tray_win::START_MINIMIZED_HOLD.store(false, std::sync::atomic::Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.start_minimized_active {
+            // 原生层拦截未授权 ShowWindow，同时首帧后立即隐藏并最小化兜底
+            crate::tray_win::START_MINIMIZED_HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
+            crate::tray_win::install_native_wnd_hook();
+            crate::tray_win::hide_native_window_if_hidden_start();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.handle_tray_events(ctx);
         self.images.tunnel_cfg = self.cfg.tunnel.clone();
@@ -5766,6 +5932,7 @@ impl JavDbApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.settings_draft.media_library.group_by_actor, "按第一演员分文件夹");
                     ui.checkbox(&mut self.settings_draft.media_library.group_by_maker, "按片商分文件夹");
+ui.checkbox(&mut self.settings_draft.media_library.write_actor_info, "在 NFO 中写入演员信息");
                     ui.checkbox(&mut self.media_fetch_online, "联网抓取完整元数据（演员/片商/标签/封面）");
                 });
                 ui.horizontal(|ui| {
@@ -6385,6 +6552,27 @@ impl Drop for JavDbApp {
     }
 }
 
+pub(crate) fn target_with_page(target: &PageTarget, page: u32) -> Option<PageTarget> {
+    if let PageTarget::Search {
+        query,
+        kind,
+        filter,
+        sort,
+        ..
+    } = target
+    {
+        Some(PageTarget::Search {
+            query: query.clone(),
+            kind: kind.clone(),
+            filter: filter.clone(),
+            sort: sort.clone(),
+            page,
+        })
+    } else {
+        None
+    }
+}
+
 const TOAST_TTL: Duration = Duration::from_millis(4500);
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -6613,5 +6801,46 @@ mod navigation_tests {
             assert_eq!(tab.label(), query);
             assert_eq!(tab.number_suffix(), number);
         }
+    }
+}
+
+#[cfg(test)]
+mod palette_and_args_tests {
+    use super::{JavDbApp, PALETTE_COMMANDS};
+
+    #[test]
+    fn all_24_palette_commands_have_builtin_handler() {
+        assert_eq!(PALETTE_COMMANDS.len(), 24);
+        for (title, _, _) in PALETTE_COMMANDS {
+            assert!(
+                JavDbApp::is_palette_builtin_command(title),
+                "命令面板指令「{title}」缺少内置分发，会落入关键词搜索"
+            );
+        }
+        assert!(!JavDbApp::is_palette_builtin_command("ABP-123 随机关键词"));
+    }
+
+    #[test]
+    fn g10_empty_page_fallback_preserves_search_params_and_sets_previous_page() {
+        use super::PageTarget;
+        let cur = PageTarget::Search {
+            query: "测试关键词".into(),
+            kind: "cnsub".into(),
+            filter: "all".into(),
+            sort: "0".into(),
+            page: 3,
+        };
+        let back = super::target_with_page(&cur, 2).unwrap();
+        assert_eq!(
+            back,
+            PageTarget::Search {
+                query: "测试关键词".into(),
+                kind: "cnsub".into(),
+                filter: "all".into(),
+                sort: "0".into(),
+                page: 2,
+            }
+        );
+        assert!(super::target_with_page(&PageTarget::Home { page: 1 }, 2).is_none());
     }
 }

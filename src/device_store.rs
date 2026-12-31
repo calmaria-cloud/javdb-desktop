@@ -176,6 +176,19 @@ pub fn set_custom_credentials(device_id: &str, secret: &str, uuid: &str) -> Resu
     save_to_disk(&c)
 }
 
+/// 清除自定义/已落盘的设备凭据与内存缓存，使下次请求重新匿名注册。
+pub fn clear_custom_credentials() -> Result<(), String> {
+    let _writer = writer_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = creds_path();
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("删除设备配置文件失败：{e}")),
+    }
+    *mem_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(())
+}
+
 /// 返回设备身份摘要（供 UI 显示，绝不暴露 secret 明文）。
 pub fn public_summary() -> Option<(String, String, String)> {
     let cached = mem_cache().lock().ok()?.clone();

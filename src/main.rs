@@ -175,6 +175,10 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    if start_minimized_arg {
+        javdb_desktop::tray_win::START_MINIMIZED_HOLD
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let initial_cfg = javdb_desktop::config::load_config();
     eframe::run_native(
         "JavDB Desktop",
@@ -184,6 +188,7 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(ui::JavDbApp::new(
                 &cc.egui_ctx,
                 initial_open.take(),
+                start_minimized_arg,
             )))
         }),
     )
